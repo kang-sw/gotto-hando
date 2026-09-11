@@ -64,6 +64,7 @@ When a spec heading `{#slug}` changes, include `renamed-spec: <old-stem> -> <new
 
 1. **[Rule name].** [Rule description.]
 2. **[Rule name].** [Rule description.]
+3. **Bidirectional bridge compatibility.** Before releasing a client-to-bridge protocol change, test old-client/new-bridge and new-client/old-bridge against the latest release; both directions must pass within one `major.minor` line, and either failure requires a minor bump before 1.0.
 
 <!-- Optional for GUI/TUI projects:
 1. **Headless-testable architecture.** Domain logic and state live in framework-agnostic layers testable without a display. UI layers stay thin: no branching logic, state ownership, or domain knowledge.
