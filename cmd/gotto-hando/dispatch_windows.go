@@ -41,7 +41,8 @@ func requestPerms(opts parsedOptions, stdout, stderr io.Writer, abort func(outpu
 // BRIDGE). It never emits JSONL/plain result output of its own - only the
 // "already running" failure path goes through the normal abort()
 // machinery, matching how every other not-yet-implemented option in this
-// file already reports its usage error.
+// file already reports its usage error. A successful startup writes its
+// human-facing status banner to stderr, never to the result stream.
 func runBridge(opts parsedOptions, stdout, stderr io.Writer, abort func(output.ErrorCode, string) int) int {
 	listener, err := winbackend.ListenBridge()
 	if err != nil {
@@ -70,6 +71,7 @@ func runBridge(opts parsedOptions, stdout, stderr io.Writer, abort func(output.E
 		listener.Close()
 	}()
 
+	writeBridgeBanner(stderr)
 	logLine("bridge started")
 	for {
 		conn, err := listener.Accept()

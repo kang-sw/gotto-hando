@@ -124,6 +124,7 @@ func runBridge(opts parsedOptions, stdout, stderr io.Writer, abort func(output.E
 		listener.Close()
 	}()
 
+	writeBridgeBanner(stderr)
 	logLine("bridge started")
 	for {
 		conn, err := listener.Accept()

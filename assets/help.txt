@@ -83,9 +83,11 @@ grep for it.
   --bridge           run the session bridge in the foreground until
                      interrupted (Ctrl-C) or killed. Start it from a
                      terminal window inside the GUI session, or register
-                     it at logon (--help-macos / --help-windows). Standalone
-                     like --help*: no <dest>, no lines. Exit 0 on Ctrl-C, 2
-                     if another bridge of this user is already running.
+                     it at logon (--help-macos / --help-windows). After a
+                     successful start it prints an ASCII status banner and
+                     version to stderr. Standalone like --help*: no <dest>,
+                     no lines. Exit 0 on Ctrl-C, 2 if another bridge of this
+                     user is already running.
                      Protocol and endpoint: --help-remote SESSION BRIDGE.
   --version          print the version; exit 0.
   --request-perms    macOS only; used as `local --request-perms` or
