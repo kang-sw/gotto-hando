@@ -25,6 +25,7 @@ try {
   # PowerShell 5.1 coerces $null to an empty string; File.Replace needs a null backup path.
   try { if (Test-Path $target) { [IO.File]::Replace($stage, $target, [System.Management.Automation.Language.NullString]::Value) } else { Move-Item $stage $target -ErrorAction Stop } } catch { Remove-Item $stage -Force -ErrorAction SilentlyContinue; throw "Could not replace $target (it may be locked); original was left unchanged. Close the running program and rerun the installer." }
   Write-Host "Installed gotto-hando $Version at $target"
+  # On Windows, a running image is not equivalent to a replacement-denying lock (atomic replacement may succeed while the running process keeps its old image). Preserve any running process and print manual restart guidance rather than adding process discovery, termination, or bridge startup.
   Write-Host "If a bridge is running, restart it manually with: gotto-hando --bridge"
   if (-not (($env:Path -split ';') -contains $InstallDir)) { Write-Warning ($InstallDir + " is not on PATH (PATH unchanged); run [Environment]::SetEnvironmentVariable('Path', '" + $InstallDir.Replace("'", "''") + ";' + [Environment]::GetEnvironmentVariable('Path','User'), 'User') if desired") }
 } finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }

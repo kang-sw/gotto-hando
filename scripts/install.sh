@@ -23,8 +23,10 @@ curl --fail --silent --show-error --location "$BASE/SHA256SUMS" -o "$TMP/SHA256S
 (cd "$TMP" && awk -v a="$ASSET" '$2 == a { n++; row=$0 } END { if (n != 1) exit 1; print row }' SHA256SUMS | shasum -a 256 -c -)
 mkdir -p "$DEST"
 TARGET="$DEST/gotto-hando"
+# Reject directory targets explicitly so ordinary mv does not move the staged file inside a directory.
 [[ ! -d "$TARGET" ]] || { echo "installation target is a directory: $TARGET" >&2; exit 1; }
 chmod 0755 "$TMP/$ASSET"
+# Stage in $DEST (not $TMP, which may be on another filesystem) and chmod 0755 before mv so an unusable executable is never exposed.
 STAGE="$(mktemp "$DEST/.gotto-hando.XXXXXX")"
 trap 'rm -rf "$TMP" "$STAGE"' EXIT
 cp "$TMP/$ASSET" "$STAGE"

@@ -201,6 +201,10 @@ func forwardToBridge(opts parsedOptions, seq *ir.Sequence, stdout, stderr io.Wri
 	_ = output.WriteStart(stdout, opts.JSONL, opts.Dest, outDir)
 	startedAt := time.Now()
 	ok, errN, skip := 0, 0, 0
+	// Local start was already emitted above, so this path must emit only done
+	// (never another start). resultCounts tracks primary op results (counting
+	// ordinary warnings as ok) while excluding end-of-run kd/md auto-release
+	// warnings to stay aligned with engine.Run.
 	stateUnknownDone := func() int {
 		_ = output.WriteDone(stdout, opts.JSONL, output.Done{
 			OK: ok, Err: errN, Skip: skip, ElapsedMS: time.Since(startedAt).Milliseconds(), StateUnknown: true,

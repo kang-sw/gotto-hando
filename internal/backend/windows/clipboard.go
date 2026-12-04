@@ -105,6 +105,11 @@ func (b *Backend) ClipboardSetImage(ctx context.Context, image backend.Clipboard
 	return nil
 }
 
+// setClipboardBytes transfers HGLOBAL ownership to Windows on a successful
+// SetClipboardData call: free the allocation on GlobalLock or SetClipboardData
+// failure, never after a successful SetClipboardData (Windows owns it then;
+// critical for long-lived resident bridge processes publishing both PNG and
+// CF_DIB).
 func setClipboardBytes(format uintptr, data []byte) error {
 	h, _, _ := procGlobalAlloc.Call(gmemMoveable, uintptr(len(data)))
 	if h == 0 {
