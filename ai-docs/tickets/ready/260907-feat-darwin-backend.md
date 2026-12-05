@@ -143,11 +143,10 @@ CAVEATS, and all of `assets/help-macos.txt`.
 
 ## Spec Impact
 
-None expected. `ai-docs/spec/help-macos.md` (one pointer anchor per
-`== SECTION ==` of `assets/help-macos.txt`) is created by
-`260907-feat-cli-core` together with `help.md`; this ticket adds an anchor
-there only if it adds a new `== SECTION ==` to `assets/help-macos.txt`, and
-never touches other anchors.
+None expected. Embedded `assets/help*.txt` and the remaining drift tests are
+the single source of truth (`ai-docs/spec/` and `assets/spec_drift_test.go`
+were retired in `9dbcd99` / `c4cb6ca`); any macOS behavior change updates
+`assets/help-macos.txt` directly in the same commit.
 
 ## Phases
 

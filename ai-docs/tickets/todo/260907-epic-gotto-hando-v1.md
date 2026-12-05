@@ -46,21 +46,18 @@ Milestones covered (see CONCEPT.md ch. 13):
 
 ## Cross-Child Decisions
 
-1. **Single source of truth.** `assets/help.txt`, `help-macos.txt`,
-   `help-windows.txt`, `help-remote.txt` are the only normative documents.
+1. **Single source of truth.** Embedded `assets/help.txt`, `help-macos.txt`,
+   `help-windows.txt`, and `help-remote.txt` are the only normative documents.
    Any caller-visible behavior change edits the help text in the same commit
    as the code. CONCEPT.md carries rationale only; when it disagrees with the
-   help text, the help text wins. Spec files under `ai-docs/spec/` are thin
-   anchor-per-section pointers into the help files, never a second
-   description of behavior.
-2. **Help drift is a test failure.** The drift tests landed by
-   `feat-cli-core` (spec anchor <-> `== SECTION ==` existence, parser command
-   table <-> `== COMMANDS ==`, enum/limit constants <-> help tables,
-   `--help*` output byte-identical to the embedded asset) must stay green in
-   every child. `feat-cli-core` therefore creates all four pointer spec
-   files (`help.md`, `help-macos.md`, `help-windows.md`, `help-remote.md`)
-   at its closeout; later children add an anchor only when they add a
-   `== SECTION ==`.
+   help text, the help text wins. (The `ai-docs/spec/` anchor layer was
+   retired in `9dbcd99`.)
+2. **Help drift is a test failure.** The remaining drift tests landed by
+   `feat-cli-core` (parser command table <-> `== COMMANDS ==`, enum/limit
+   constants <-> help tables, `--help*` output byte-identical to the embedded
+   asset) must stay green in every child. (`ai-docs/spec/` and
+   `assets/spec_drift_test.go` were retired in `9dbcd99` / `c4cb6ca`, so
+   children do not maintain spec-anchor files.)
 3. **One IR, one backend interface.** The parser produces the IR shown by
    `--ir` (help.txt IR JSON section); the engine drives a Go `Backend`
    interface defined in `feat-cli-core`; darwin and windows are two
@@ -97,7 +94,7 @@ Milestones covered (see CONCEPT.md ch. 13):
   named apps, paths and window titles substituted by ones present on the
   test machines (TextEdit/Notepad, a temp directory) - every line must
   parse unchanged (drift test (g)) and the substituted sequence must exit 0;
-  drift tests pass; `ai-docs/spec/` carries an anchor for every help
-  section.
+  the remaining drift tests pass (the `ai-docs/spec/` anchor layer and
+  `assets/spec_drift_test.go` were retired in `9dbcd99` / `c4cb6ca`).
 - Dropped: the project direction changes to MCP or to a non-Go runtime.
 - Deferred: everything listed under Non-Scope.
