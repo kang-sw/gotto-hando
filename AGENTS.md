@@ -22,6 +22,12 @@ Read at every session start, before other action:
 - **Ask first:** new components/protocols, architecture changes, cross-module interfaces, observable behavior changes.
 - **Always ask:** deleting functionality, changing protocol/API semantics, modifying persistence schema.
 
+### Review Policy
+
+```text
+review-track: main
+```
+
 ### Implementation Conventions
 
 | paths | manual |
