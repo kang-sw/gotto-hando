@@ -186,13 +186,12 @@ printf '%s\n' 'm[]1024,133' 'c' 'cap' | gotto-hando winbox
 help 텍스트가 스펙이므로 "구현이 help와 다르다"는 곧 버그다. 다음 테스트를 `assets`와 각 패키지에 둔다.
 
 1. **형식 lint** (`assets`): 네 파일 모두 UTF-8, 80컬럼(표·예제 줄은 100컬럼) 이내, 헤더가 `^== [A-Za-z0-9 ,/:()-]+ ==$` 형식(대문자 기본, 커맨드·플래그 이름만 소문자 허용), 파일 끝 개행 하나, 헤더 중복 없음.
-2. **스펙 앵커 ↔ help 섹션 존재 검사**: `ai-docs/spec/*.md`의 각 앵커(`{#slug}`)는 자신이 근거로 삼는 help 파일과 섹션 이름을 명시한다(예: `help.txt#COMMANDS`). 테스트는 모든 앵커가 가리키는 섹션이 실제로 존재하는지, 그리고 `help.txt`의 필수 섹션 집합(SYNOPSIS, OPTIONS, QUICK START, SYNTAX, GRAMMAR, MODIFIERS, MODIFIER KEYS, COORDINATES, DURATIONS, TEXT ESCAPES, WINDOW SELECTORS, COMMANDS, KEY NAMES, EXECUTION, STATE MACHINE, ERROR POLICY, OUTPUT, JSONL, IR JSON, ERROR CODES, EXIT CODES, LIMITS, CAVEATS, SHELL QUOTING, DESTINATIONS, EXAMPLES, SEE ALSO)이 빠짐없이 있는지 검사한다.
-3. **파서 커맨드 테이블 ↔ `== COMMANDS ==` 일치 검사** (`internal/syntax`): `== COMMANDS ==` 섹션에서 `^  <cmd>( \[|$)` 패턴으로 커맨드 이름을 추출해 파서의 커맨드 테이블과 **양방향** 집합 비교. 각 커맨드의 허용 모디파이어(대괄호 안의 flag/key 이름)도 파서 테이블과 비교한다.
-4. **키 이름 ↔ `== KEY NAMES ==`**: 섹션의 토큰(별칭 `a|b` 분리, `f1-f24`·`numpad0-numpad9` 전개)과 키 테이블의 양방향 비교.
-5. **에러/exit 코드 ↔ 열거형**: `== ERROR CODES ==`의 `E_*` 집합과 `backend` 에러 코드 열거형, `== EXIT CODES ==`의 0–5와 `output`의 exit 계산.
-6. **제한 상수 ↔ `== LIMITS ==`**: `ir/limits.go`의 상수를 표의 숫자와 대조(줄 수, 64 KiB, 코드 8키, 틱 1..50, 캡처 121 등).
-7. **예제 파싱**: `== EXAMPLES ==`, `== QUICK START ==`, `== COMMANDS ==`의 예제 줄(`'...'` 인용 인자와 들여쓴 bracket-form 줄)을 전부 `--check`로 통과시킨다.
-8. **CLI 계약**: `--help*`가 파일과 바이트 동일한 출력 + exit 0, 다른 옵션·줄과 함께 줘도 동일.
+2. **파서 커맨드 테이블 ↔ `== COMMANDS ==` 일치 검사** (`internal/syntax`): `== COMMANDS ==` 섹션에서 `^  <cmd>( \[|$)` 패턴으로 커맨드 이름을 추출해 파서의 커맨드 테이블과 **양방향** 집합 비교. 각 커맨드의 허용 모디파이어(대괄호 안의 flag/key 이름)도 파서 테이블과 비교한다.
+3. **키 이름 ↔ `== KEY NAMES ==`**: 섹션의 토큰(별칭 `a|b` 분리, `f1-f24`·`numpad0-numpad9` 전개)과 키 테이블의 양방향 비교.
+4. **에러/exit 코드 ↔ 열거형**: `== ERROR CODES ==`의 `E_*` 집합과 `backend` 에러 코드 열거형, `== EXIT CODES ==`의 0–5와 `output`의 exit 계산.
+5. **제한 상수 ↔ `== LIMITS ==`**: `ir/limits.go`의 상수를 표의 숫자와 대조(줄 수, 64 KiB, 코드 8키, 틱 1..50, 캡처 121 등).
+6. **예제 파싱**: `== EXAMPLES ==`, `== QUICK START ==`, `== COMMANDS ==`의 예제 줄(`'...'` 인용 인자와 들여쓴 bracket-form 줄)을 전부 `--check`로 통과시킨다.
+7. **CLI 계약**: `--help*`가 파일과 바이트 동일한 출력 + exit 0, 다른 옵션·줄과 함께 줘도 동일.
 
 ---
 
