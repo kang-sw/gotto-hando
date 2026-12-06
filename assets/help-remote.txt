@@ -120,17 +120,24 @@ wrapper, the session bridge, remote setup, quoting, troubleshooting.
     macOS    unix socket $HOME/Library/Application Support/gotto-hando/
              bridge.sock (file 0600, directory 0700)
     Windows  named pipe \\.\pipe\gotto-hando-<username> (ACL: current user)
-  Protocol: the caller writes ONE IR JSON document (help.txt IR JSON) with
-  an extra top-level "run" object {"deadline_ms":N,"keep_going":b,
-  "quiet":b,"cap_on_error":b} - or {"v":1,"request_perms":true} for
-  --request-perms - then half-closes; the bridge answers with the same
-  JSONL it would print on stdout with --inline-captures, ending with the
-  done object - or the perms object
+  Protocol: the caller writes ONE newline-delimited IR JSON document
+  (help.txt IR JSON) with an extra top-level "run" object
+  {"deadline_ms":N,"keep_going":b,"quiet":b,"cap_on_error":b} - or
+  {"v":1,"request_perms":true} for --request-perms. After sending the
+  request, the caller may half-close (request-side EOF does not cancel the
+  run) or keep its write half open to send an optional mid-run cancel frame
+  {"v":1,"cancel":true} (trailing non-cancel lines are ignored); the bridge
+  answers with the same JSONL it would print on stdout with
+  --inline-captures, ending with the done object - or the perms object
   {"event":"perms","accessibility":"ok|missing","screen":"ok|missing"} for
   --request-perms, or an abort object when preflight fails or the IR "v"
   is not the bridge's (abort E_CONNECT) - and closes. One run at a time: a
-  second caller waits until the first run has finished. The caller
-  disconnecting aborts the run and releases held keys.
+  second caller waits until the first run has finished. On a cancel frame,
+  the bridge stops the run, releases held keys, and streams E_CANCELED and
+  done; older v0.2.0 bridges ignore post-request cancel frames, so v0.2.1
+  clients fall back to closing the connection after a 5s grace period. A
+  caller disconnecting during streaming cancels on write error and releases
+  held keys.
   Log: macOS ~/Library/Logs/gotto-hando/bridge.log, Windows
   %LOCALAPPDATA%\gotto-hando\bridge.log (one line per run and error; no
   sequence contents, no images). The bridge writes nothing else to disk.

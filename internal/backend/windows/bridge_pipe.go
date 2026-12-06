@@ -258,48 +258,28 @@ type pipeConn struct {
 }
 
 func (c *pipeConn) Read(p []byte) (int, error) {
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer windows.CloseHandle(ev)
-
-	ov := &windows.Overlapped{HEvent: ev}
-	var n uint32
-
-	c.readMu.Lock()
-	if c.readCanceled {
-		c.readMu.Unlock()
-		return 0, errPipeReadCanceled
-	}
-	err = windows.ReadFile(c.handle, p, &n, ov)
-	pending := errors.Is(err, windows.ERROR_IO_PENDING)
-	if pending {
-		c.activeReadOv = ov
-	}
-	c.readMu.Unlock()
-
-	if pending {
-		err = windows.GetOverlappedResult(c.handle, ov, &n, true)
-		c.readMu.Lock()
-		if c.activeReadOv == ov {
-			c.activeReadOv = nil
-		}
-		c.readMu.Unlock()
-	} else if err == nil && n == 0 && len(p) > 0 {
-		_ = windows.GetOverlappedResult(c.handle, ov, &n, false)
-	}
-
-	if err != nil {
-		if errors.Is(err, windows.ERROR_BROKEN_PIPE) {
-			return int(n), io.EOF
-		}
-		return int(n), err
-	}
-	if n == 0 {
-		return 0, io.EOF
-	}
-	return int(n), nil
+	return pipeReadOverlapped(c.handle, p,
+		func(ov *windows.Overlapped, n *uint32) (bool, error) {
+			c.readMu.Lock()
+			defer c.readMu.Unlock()
+			if c.readCanceled {
+				return false, errPipeReadCanceled
+			}
+			err := windows.ReadFile(c.handle, p, n, ov)
+			pending := errors.Is(err, windows.ERROR_IO_PENDING)
+			if pending {
+				c.activeReadOv = ov
+			}
+			return pending, err
+		},
+		func(ov *windows.Overlapped) {
+			c.readMu.Lock()
+			if c.activeReadOv == ov {
+				c.activeReadOv = nil
+			}
+			c.readMu.Unlock()
+		},
+	)
 }
 
 // CancelRead unblocks any in-flight Read (and makes subsequent Reads fail
@@ -314,7 +294,15 @@ func (c *pipeConn) CancelRead() {
 	c.readMu.Unlock()
 }
 
-func (c *pipeConn) Write(p []byte) (int, error) { return pipeWriteOverlapped(c.handle, p) }
+func (c *pipeConn) Write(p []byte) (int, error) {
+	return pipeWriteOverlapped(c.handle, p,
+		func(chunk []byte, ov *windows.Overlapped, n *uint32) (bool, error) {
+			err := windows.WriteFile(c.handle, chunk, n, ov)
+			return errors.Is(err, windows.ERROR_IO_PENDING), err
+		},
+		nil,
+	)
+}
 
 func (c *pipeConn) Close() error {
 	c.closeOnce.Do(func() {
@@ -353,89 +341,45 @@ type clientPipeConn struct {
 }
 
 func (c *clientPipeConn) Read(p []byte) (int, error) {
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer windows.CloseHandle(ev)
-
-	ov := &windows.Overlapped{HEvent: ev}
-	var n uint32
-
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return 0, io.ErrClosedPipe
-	}
-	err = windows.ReadFile(c.handle, p, &n, ov)
-	pending := errors.Is(err, windows.ERROR_IO_PENDING)
-	if pending {
-		c.inflight.Add(1)
-	}
-	c.mu.Unlock()
-
-	if pending {
-		err = windows.GetOverlappedResult(c.handle, ov, &n, true)
-		c.inflight.Done()
-	} else if err == nil && n == 0 && len(p) > 0 {
-		_ = windows.GetOverlappedResult(c.handle, ov, &n, false)
-	}
-
-	if err != nil {
-		if errors.Is(err, windows.ERROR_BROKEN_PIPE) {
-			return int(n), io.EOF
-		}
-		return int(n), err
-	}
-	if n == 0 {
-		return 0, io.EOF
-	}
-	return int(n), nil
+	return pipeReadOverlapped(c.handle, p,
+		func(ov *windows.Overlapped, n *uint32) (bool, error) {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.closed {
+				return false, io.ErrClosedPipe
+			}
+			err := windows.ReadFile(c.handle, p, n, ov)
+			pending := errors.Is(err, windows.ERROR_IO_PENDING)
+			if pending {
+				c.inflight.Add(1)
+			}
+			return pending, err
+		},
+		func(_ *windows.Overlapped) {
+			c.inflight.Done()
+		},
+	)
 }
 
 func (c *clientPipeConn) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer windows.CloseHandle(ev)
-
-	total := 0
-	for total < len(p) {
-		_ = windows.ResetEvent(ev)
-		ov := &windows.Overlapped{HEvent: ev}
-		var n uint32
-
-		c.mu.Lock()
-		if c.closed {
-			c.mu.Unlock()
-			return total, io.ErrClosedPipe
-		}
-		err = windows.WriteFile(c.handle, p[total:], &n, ov)
-		pending := errors.Is(err, windows.ERROR_IO_PENDING)
-		if pending {
-			c.inflight.Add(1)
-		}
-		c.mu.Unlock()
-
-		if pending {
-			err = windows.GetOverlappedResult(c.handle, ov, &n, true)
+	return pipeWriteOverlapped(c.handle, p,
+		func(chunk []byte, ov *windows.Overlapped, n *uint32) (bool, error) {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.closed {
+				return false, io.ErrClosedPipe
+			}
+			err := windows.WriteFile(c.handle, chunk, n, ov)
+			pending := errors.Is(err, windows.ERROR_IO_PENDING)
+			if pending {
+				c.inflight.Add(1)
+			}
+			return pending, err
+		},
+		func() {
 			c.inflight.Done()
-		} else if err == nil && n == 0 {
-			_ = windows.GetOverlappedResult(c.handle, ov, &n, false)
-		}
-		total += int(n)
-		if err != nil {
-			return total, err
-		}
-		if n == 0 {
-			return total, io.ErrShortWrite
-		}
-	}
-	return total, nil
+		},
+	)
 }
 
 func (c *clientPipeConn) Close() error {
@@ -450,7 +394,54 @@ func (c *clientPipeConn) Close() error {
 	return c.closeErr
 }
 
-func pipeWriteOverlapped(h windows.Handle, p []byte) (int, error) {
+// pipeReadOverlapped executes one overlapped ReadFile initiated by start. When
+// start reports pending == true, it waits via GetOverlappedResult and then
+// invokes onPendingDone (if non-nil).
+func pipeReadOverlapped(
+	h windows.Handle,
+	p []byte,
+	start func(ov *windows.Overlapped, n *uint32) (pending bool, err error),
+	onPendingDone func(ov *windows.Overlapped),
+) (int, error) {
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(ev)
+
+	ov := &windows.Overlapped{HEvent: ev}
+	var n uint32
+	pending, err := start(ov, &n)
+	if pending {
+		err = windows.GetOverlappedResult(h, ov, &n, true)
+		if onPendingDone != nil {
+			onPendingDone(ov)
+		}
+	} else if err == nil && n == 0 && len(p) > 0 {
+		_ = windows.GetOverlappedResult(h, ov, &n, false)
+	}
+
+	if err != nil {
+		if errors.Is(err, windows.ERROR_BROKEN_PIPE) {
+			return int(n), io.EOF
+		}
+		return int(n), err
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return int(n), nil
+}
+
+// pipeWriteOverlapped writes all of p via overlapped WriteFile chunks initiated
+// by start. When start reports pending == true, it waits via
+// GetOverlappedResult and then invokes onPendingDone (if non-nil).
+func pipeWriteOverlapped(
+	h windows.Handle,
+	p []byte,
+	start func(chunk []byte, ov *windows.Overlapped, n *uint32) (pending bool, err error),
+	onPendingDone func(),
+) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -465,9 +456,12 @@ func pipeWriteOverlapped(h windows.Handle, p []byte) (int, error) {
 		_ = windows.ResetEvent(ev)
 		ov := &windows.Overlapped{HEvent: ev}
 		var n uint32
-		err := windows.WriteFile(h, p[total:], &n, ov)
-		if errors.Is(err, windows.ERROR_IO_PENDING) {
+		pending, err := start(p[total:], ov, &n)
+		if pending {
 			err = windows.GetOverlappedResult(h, ov, &n, true)
+			if onPendingDone != nil {
+				onPendingDone()
+			}
 		} else if err == nil && n == 0 {
 			_ = windows.GetOverlappedResult(h, ov, &n, false)
 		}

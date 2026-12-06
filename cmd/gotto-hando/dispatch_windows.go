@@ -180,7 +180,10 @@ func forwardToBridge(ctx context.Context, opts parsedOptions, seq *ir.Sequence, 
 	if err != nil {
 		return abort(output.EValidate, err.Error())
 	}
-	if _, err := conn.Write(append(req, '\n')); err != nil {
+	if err := writeBridgeRequest(ctx, conn, append(req, '\n')); err != nil {
+		if ctx.Err() != nil {
+			return abort(output.ECanceled, "run canceled")
+		}
 		return abort(output.EConnect, "bridge connection failed: "+err.Error())
 	}
 	stopCancelWatch := startBridgeCancelWatcher(ctx, conn)

@@ -31,15 +31,15 @@ type RunEnvelope struct {
 	CapOnError bool `json:"cap_on_error"`
 }
 
-// Framing: one JSON document per bridge request, terminated by '\n' (the
-// caller always emits it compact, one line - see EncodeRequest). Named
-// pipes have no clean half-close primitive, and the ticket text only says
-// "writes ONE IR JSON document ... then half-closes" without specifying
-// the framing mechanics; this newline-delimited shape matches the
-// JSONL-everywhere convention already used for every other wire/file
-// format in this codebase and is trivially fakeable with net.Pipe()/
-// io.Pipe() in tests. This is a Phase-0-local protocol detail Phase 1/2
-// (the ssh-wrapped <dest> transport) can revisit.
+// Framing: each message on a bridge connection is one compact JSON document
+// terminated by '\n' (see EncodeRequest, EncodeRequestPerms, EncodeCancel).
+// After writing the request line, a caller may either half-close (v0.2.0
+// protocol; request-side EOF does NOT cancel the run) or keep its write half
+// open to send an optional mid-run cancel frame ({"v":1,"cancel":true}\n).
+// Trailing non-cancel lines are ignored; actual client disconnects during
+// streaming still cancel on write failure. Older v0.2.0 bridges ignore
+// post-request cancel frames, so v0.2.1 clients fall back to closing the
+// connection after a 5s grace period.
 
 // decodeRequest decodes one bridge request body: the IR sequence via
 // ir.Unmarshal (which ignores unknown top-level keys, including "run" and
@@ -97,6 +97,16 @@ type cancelBody struct {
 func EncodeCancel() []byte {
 	b, _ := json.Marshal(cancelBody{V: ir.SchemaVersion, Cancel: true})
 	return b
+}
+
+// IsCancelFrame reports whether line is a client->bridge mid-run cancellation
+// frame (`{"v":<ir.SchemaVersion>,"cancel":true}`).
+func IsCancelFrame(line []byte) bool {
+	var f cancelBody
+	if err := json.Unmarshal(line, &f); err != nil {
+		return false
+	}
+	return f.V == ir.SchemaVersion && f.Cancel
 }
 
 // EncodeRequest builds one bridge request body: seq's IR JSON compacted to

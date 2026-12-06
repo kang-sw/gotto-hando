@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/kang-sw/gotto-hando/internal/bridge"
@@ -166,8 +167,41 @@ func okMissing(ok bool) string {
 
 // bridgeCancelGrace bounds how long forwardToBridge waits for the bridge to
 // deliver E_CANCELED + done after sending a cancel frame (protects against an
-// older v0.2.0 bridge that ignores cancel frames or a wedged peer).
-const bridgeCancelGrace = 5 * time.Second
+// older v0.2.0 bridge that ignores cancel frames or a wedged peer). Var (not
+// const) so tests can shorten the wait.
+var bridgeCancelGrace = 5 * time.Second
+
+// writeBridgeRequest writes the initial request frame to conn while honoring
+// ctx cancellation during a blocking Write (e.g., bridge busy with another run
+// and the socket buffer fills). If ctx cancels before Write completes, conn is
+// closed to unblock Write immediately. Once Write returns, the pre-write
+// watcher is disarmed and joined before returning so it can never race with
+// startBridgeCancelWatcher.
+func writeBridgeRequest(ctx context.Context, conn io.ReadWriteCloser, data []byte) error {
+	var closeMu sync.Mutex
+	disarmed := false
+	writeDone := make(chan struct{})
+	watchExited := make(chan struct{})
+	go func() {
+		defer close(watchExited)
+		select {
+		case <-ctx.Done():
+			closeMu.Lock()
+			if !disarmed {
+				_ = conn.Close()
+			}
+			closeMu.Unlock()
+		case <-writeDone:
+		}
+	}()
+	_, err := conn.Write(data)
+	closeMu.Lock()
+	disarmed = true
+	closeMu.Unlock()
+	close(writeDone)
+	<-watchExited
+	return err
+}
 
 // startBridgeCancelWatcher monitors ctx after the bridge request has been sent.
 // On cancellation, it sends a cancel frame so the bridge stops the in-flight

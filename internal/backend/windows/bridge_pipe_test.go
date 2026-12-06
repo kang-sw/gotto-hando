@@ -3,6 +3,7 @@
 package windows
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kang-sw/gotto-hando/internal/backend/dryrun"
+	"github.com/kang-sw/gotto-hando/internal/bridge"
 )
 
 var bridgePipeTestID atomic.Uint64
@@ -336,5 +340,58 @@ func TestPipeListenerCloseDuringActiveConnPreservesTerminalFlush(t *testing.T) {
 	if c, err := DialBridge(name); err == nil {
 		_ = c.Close()
 		t.Fatal("DialBridge succeeded after listener and active conn closed, want error")
+	}
+}
+
+// TestPipeConnPreRequestCancelAndListenerCloseReleasesHandle verifies N3 on
+// Windows: if a client connects and sends 0 bytes while the bridge receives a
+// shutdown signal (ctx cancel + PipeListener.Close), Session.Handle unblocks
+// the initial Read via CancelRead, exits promptly, and pipeConn.Close releases
+// the underlying pipe handle cleanly.
+func TestPipeConnPreRequestCancelAndListenerCloseReleasesHandle(t *testing.T) {
+	name := uniqueBridgePipeName(t)
+	l, err := listenBridgeAt(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	accepted := acceptBridgePipe(t, l)
+	client, err := DialBridge(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server := <-accepted
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sess := &bridge.Session{Backend: &dryrun.Backend{}}
+	handleDone := make(chan struct{})
+	go func() {
+		sess.Handle(ctx, server)
+		close(handleDone)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	cancel()
+	if err := l.Close(); err != nil {
+		t.Fatalf("listener.Close: %v", err)
+	}
+
+	select {
+	case <-handleDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Session.Handle did not exit promptly after ctx cancel during idle pre-request read")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Handle exit took %s, want well under 1s", elapsed)
+	}
+
+	if _, err := l.Accept(); !errors.Is(err, ErrListenerClosed) {
+		t.Fatalf("Accept after close = %v, want ErrListenerClosed", err)
+	}
+	if c, err := DialBridge(name); err == nil {
+		_ = c.Close()
+		t.Fatal("DialBridge succeeded after pre-request cancel + listener close, want error")
 	}
 }

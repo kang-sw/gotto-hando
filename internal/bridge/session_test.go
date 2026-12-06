@@ -911,58 +911,98 @@ func TestHandleClientCancelFrameCancelsAndStreamsDone(t *testing.T) {
 	}
 }
 
-// (o) Client closing the connection mid-sleep cancels the in-flight run
-// immediately via EOF detection (without waiting for sleep or the next write)
-// and releases held keys under a bounded cleanup context.
-func TestHandleClientCloseMidSleepCancelsAndReleasesHeldKey(t *testing.T) {
-	seq := parseSeq(t, "kd[]shift", "sleep[]10s", "k[]a")
-	be := &cleanupCheckBackend{Backend: &dryrun.Backend{}}
+// (o) v0.2.0 half-close compatibility (N1): a caller that writes its request
+// and immediately half-closes the write side (CloseWrite) must NOT be treated
+// as canceled - request-side EOF leaves the run executing normally to done.
+func TestHandleHalfCloseRunsToCompletion(t *testing.T) {
+	seq := parseSeq(t, "sleep[]30ms", "qinfo")
+	be := &dryrun.Backend{}
 	sess := &bridge.Session{Backend: be}
 
-	client, server := net.Pipe()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+
 	done := make(chan struct{})
 	go func() {
-		sess.Handle(context.Background(), server)
+		defer close(done)
+		srv, err := ln.Accept()
+		if err != nil {
+			t.Errorf("Accept: %v", err)
+			return
+		}
+		sess.Handle(context.Background(), srv)
+	}()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	tcpConn := conn.(*net.TCPConn)
+
+	body, err := bridge.EncodeRequest(seq, bridge.RunEnvelope{DeadlineMS: 5000})
+	if err != nil {
+		t.Fatalf("EncodeRequest: %v", err)
+	}
+	if _, err := tcpConn.Write(append(body, '\n')); err != nil {
+		t.Fatalf("Write request: %v", err)
+	}
+	if err := tcpConn.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+
+	events := readEvents(t, tcpConn)
+	<-done
+
+	if len(events) != 4 {
+		t.Fatalf("events = %+v, want 4 (start, sleep ok, qinfo ok, done)", events)
+	}
+	if events[1].Status != "ok" || events[1].Cmd != "sleep" {
+		t.Fatalf("events[1] = %+v, want ok/sleep", events[1])
+	}
+	if events[2].Status != "ok" || events[2].Cmd != "qinfo" {
+		t.Fatalf("events[2] = %+v, want ok/qinfo", events[2])
+	}
+	if events[3].Event != "done" || events[3].raw["ok"] != float64(2) || events[3].raw["err"] != float64(0) {
+		t.Fatalf("events[3] = %+v, want done ok=2 err=0 (half-close must not cancel)", events[3])
+	}
+}
+
+// (p) Pre-request context cancel (N3): if a client connects and sends 0 bytes,
+// canceling Handle's ctx unblocks the initial request read promptly without
+// writing a bogus parse error.
+func TestHandlePreRequestReadHonorsContextCancel(t *testing.T) {
+	be := &dryrun.Backend{}
+	sess := &bridge.Session{Backend: be}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	client, server := net.Pipe()
+	defer client.Close()
+
+	done := make(chan struct{})
+	go func() {
+		sess.Handle(ctx, server)
 		close(done)
 	}()
 
-	reqDone := make(chan struct{})
-	go func() {
-		writeRequest(t, client, seq, bridge.RunEnvelope{DeadlineMS: 15000})
-		close(reqDone)
-	}()
-
-	sc := bufio.NewScanner(client)
-	for i := 0; i < 2; i++ {
-		if !sc.Scan() {
-			t.Fatalf("scan %d: %v", i, sc.Err())
-		}
-	}
-	<-reqDone
+	time.Sleep(30 * time.Millisecond)
 	start := time.Now()
-	_ = client.Close()
+	cancel()
 
 	select {
 	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("Handle did not cancel promptly after client closed conn mid-sleep")
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Handle did not return promptly after ctx cancel during pre-request read")
 	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("cancel after close took %s, want well under 1s", elapsed)
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Handle took %s to exit after ctx cancel, want <500ms", elapsed)
 	}
-	foundRelease := false
-	for _, c := range be.Calls {
-		if c == "KeyUp shift" {
-			foundRelease = true
-		}
-		if c == "KeyDown a" {
-			t.Fatalf("calls = %v, line 3 (k[]a) must not run after client close", be.Calls)
-		}
-	}
-	if !foundRelease {
-		t.Fatalf("calls = %v, want KeyUp shift after client close", be.Calls)
-	}
-	if len(be.keyUpLive) != 1 || !be.keyUpLive[0] || !be.keyUpHasDeadline[0] {
-		t.Fatalf("KeyUp cleanup ctx live=%v hasDeadline=%v, want [true]/[true]", be.keyUpLive, be.keyUpHasDeadline)
+
+	resp, _ := io.ReadAll(client)
+	if len(resp) != 0 {
+		t.Fatalf("response = %q, want empty (no bogus parse error on canceled pre-request read)", resp)
 	}
 }
