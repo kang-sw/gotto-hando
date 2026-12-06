@@ -7,36 +7,53 @@ import (
 	"strings"
 )
 
+// willUseStdin reports whether collectLines would read sequence lines from
+// stdin for the given inputs (-f - or implicit piped stdin without positional
+// lines). Checking this up front lets --cancel-on-stdin-eof fail fast with
+// E_VALIDATE instead of blocking on an open stdin pipe.
+func willUseStdin(fileFlag string, hasFile bool, positional []string, stdin io.Reader) bool {
+	if hasFile {
+		return fileFlag == "-"
+	}
+	if len(positional) > 0 {
+		return false
+	}
+	return !isTerminal(stdin)
+}
+
 // collectLines resolves the input line source per SYNOPSIS (help.txt:11,
 // :24-30): -f FILE (or stdin via "-") takes priority when given;
 // otherwise positional [line ...] args are used, each split on an
 // embedded "\n" (help.txt:24-25: "$'a\nb' passes two lines"); otherwise,
 // when neither is given and stdin is not a terminal, stdin is read as a
-// pipe. It performs no comment/blank-line handling or syntax validation
-// (SYNTAX, help.txt:134-176) - that belongs to the Phase 2 parser.
-func collectLines(fileFlag string, hasFile bool, positional []string, stdin io.Reader) ([]string, error) {
+// pipe. usedStdin reports whether sequence lines were read from stdin. It
+// performs no comment/blank-line handling or syntax validation (SYNTAX,
+// help.txt:134-176) - that belongs to the parser.
+func collectLines(fileFlag string, hasFile bool, positional []string, stdin io.Reader) (lines []string, usedStdin bool, err error) {
 	if hasFile {
 		if fileFlag == "-" {
-			return readAllLines(stdin)
+			lines, err = readAllLines(stdin)
+			return lines, true, err
 		}
 		f, err := os.Open(fileFlag)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		defer f.Close()
-		return readAllLines(f)
+		lines, err = readAllLines(f)
+		return lines, false, err
 	}
 	if len(positional) > 0 {
-		var lines []string
 		for _, p := range positional {
 			lines = append(lines, strings.Split(p, "\n")...)
 		}
-		return lines, nil
+		return lines, false, nil
 	}
 	if !isTerminal(stdin) {
-		return readAllLines(stdin)
+		lines, err = readAllLines(stdin)
+		return lines, true, err
 	}
-	return nil, nil
+	return nil, false, nil
 }
 
 func readAllLines(r io.Reader) ([]string, error) {

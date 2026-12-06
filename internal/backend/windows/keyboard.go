@@ -57,7 +57,13 @@ func sendKeyScan(scan uint16, extended, up bool) error {
 // interval sleep below is per RUNE, not per code unit, matching that
 // clause).
 func (b *Backend) TypeText(ctx context.Context, s string, interval time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for _, r := range s {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var err error
 		switch r {
 		case '\n':
@@ -70,7 +76,9 @@ func (b *Backend) TypeText(ctx context.Context, s string, interval time.Duration
 		if err != nil {
 			return err
 		}
-		sleepCtx(ctx, interval)
+		if err := sleepCtx(ctx, interval); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -115,14 +123,16 @@ func sendKeyboardInput(vk, scan uint16, flags uint32) error {
 // exported from engine) because backend must not import engine (engine
 // imports backend, not the reverse, CONCEPT.md ch.8.2). Identical to
 // darwin's.
-func sleepCtx(ctx context.Context, d time.Duration) {
+func sleepCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
-		return
+		return ctx.Err()
 	}
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
+		return ctx.Err()
 	case <-t.C:
+		return nil
 	}
 }

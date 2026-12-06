@@ -2,9 +2,19 @@ package engine
 
 import (
 	"context"
+	"time"
 
 	"github.com/kang-sw/gotto-hando/internal/backend"
 )
+
+const cleanupTimeout = 5 * time.Second
+
+// cleanupCtx returns a fresh, bounded context for releasing held keys and
+// buttons so cleanup always runs even when the parent run context has been
+// canceled or timed out.
+func cleanupCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), cleanupTimeout)
+}
 
 // heldKey is one key pressed by kd and not yet released by ku (STATE
 // MACHINE, help.txt:507-509). line is the kd line, used to attribute the
@@ -55,18 +65,24 @@ func (h *heldState) releaseButton(b backend.Button) {
 }
 
 // releaseAll releases every still-held key and button in reverse order,
-// calling the backend best-effort (help.txt:515-516). It returns the count
-// released and one warn Result per released key/button (help.txt:566).
-func (h *heldState) releaseAll(ctx context.Context, be backend.Backend) (int, []autoRelease) {
+// calling the backend best-effort under a fresh bounded cleanup context
+// (help.txt:515-516). It returns the count released and one warn Result
+// per released key/button (help.txt:566).
+func (h *heldState) releaseAll(be backend.Backend) (int, []autoRelease) {
+	if len(h.keys) == 0 && len(h.buttons) == 0 {
+		return 0, nil
+	}
+	cctx, cancel := cleanupCtx()
+	defer cancel()
 	var rel []autoRelease
 	for i := len(h.keys) - 1; i >= 0; i-- {
 		k := h.keys[i]
-		_ = be.KeyUp(ctx, k.sym)
+		_ = be.KeyUp(cctx, k.sym)
 		rel = append(rel, autoRelease{line: k.line, src: k.src, cmd: "kd", what: k.sym})
 	}
 	for i := len(h.buttons) - 1; i >= 0; i-- {
 		b := h.buttons[i]
-		_ = be.ButtonUp(ctx, b.btn)
+		_ = be.ButtonUp(cctx, b.btn)
 		rel = append(rel, autoRelease{line: b.line, src: b.src, cmd: "md", what: string(b.btn)})
 	}
 	n := len(h.keys) + len(h.buttons)

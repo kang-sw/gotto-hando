@@ -81,6 +81,9 @@ func buildExecArgv(req backend.ExecReq) []string {
 // grandchild like ping.exe - with one call, leaving no orphan (ticket
 // Decision: "a Job Object as the suggested exec-timeout kill mechanism").
 func (b *Backend) Exec(ctx context.Context, req backend.ExecReq) (backend.ExecResult, error) {
+	if err := ctx.Err(); err != nil {
+		return backend.ExecResult{}, err
+	}
 	argv := buildExecArgv(req)
 	cmd := exec.Command(argv[0], argv[1:]...)
 	// cmd.Stdin left nil: Go already reads from the null device for a nil
@@ -122,6 +125,7 @@ func (b *Backend) Exec(ctx context.Context, req backend.ExecReq) (backend.ExecRe
 
 	var waitErr error
 	var timedOut bool
+	var parentDone bool
 	select {
 	case waitErr = <-waitCh:
 	case <-timeoutC:
@@ -129,11 +133,10 @@ func (b *Backend) Exec(ctx context.Context, req backend.ExecReq) (backend.ExecRe
 		killJob(job, cmd)
 		waitErr = <-waitCh
 	case <-ctx.Done():
-		// Not a timeout (req.Timeout may be unset) - a safety net so a
-		// canceled run context (e.g. the bridge's connection-dropped
-		// cancel, internal/bridge/session.go) still reaps the child instead
-		// of leaking it; reported through the generic waitErr path below,
-		// same as darwin's ctx-cancel behavior via CommandContext.
+		// Whole-run cancellation or deadline: terminate the entire Job Object
+		// process tree and report ctx.Err() so engine.Run distinguishes parent
+		// deadline/cancel (stops even under -k) from per-op timeout=.
+		parentDone = true
 		killJob(job, cmd)
 		waitErr = <-waitCh
 	}
@@ -143,6 +146,13 @@ func (b *Backend) Exec(ctx context.Context, req backend.ExecReq) (backend.ExecRe
 	outStr := decodeCodePage(stdout.buf.Bytes(), cp)
 	errStr := decodeCodePage(stderr.buf.Bytes(), cp)
 
+	if parentDone || (waitErr != nil && ctx.Err() != nil) {
+		return backend.ExecResult{
+			Stdout:    outStr,
+			Stderr:    errStr,
+			Truncated: truncated,
+		}, ctx.Err()
+	}
 	if timedOut {
 		return backend.ExecResult{
 			TimedOut:  true,

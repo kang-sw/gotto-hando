@@ -6,12 +6,18 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/kang-sw/gotto-hando/internal/backend"
 	"github.com/kang-sw/gotto-hando/internal/engine"
 	"github.com/kang-sw/gotto-hando/internal/ir"
 	"github.com/kang-sw/gotto-hando/internal/output"
 )
+
+// defaultRunDeadline is the whole-run deadline enforced by the bridge when a
+// client omits deadline_ms (0 or negative, e.g. v0.2.0 clients without
+// --timeout). Matches help.txt LIMITS "--timeout default 300s".
+const defaultRunDeadline = 300 * time.Second
 
 // Session serves bridge connections one at a time against Backend
 // (help-remote.txt SESSION BRIDGE: "One run at a time: a second caller
@@ -93,7 +99,13 @@ func (s *Session) Handle(ctx context.Context, conn io.ReadWriteCloser) {
 		return
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
+	deadline := defaultRunDeadline
+	if env.DeadlineMS > 0 {
+		deadline = time.Duration(env.DeadlineMS) * time.Millisecond
+	}
+	timeoutCtx, cancelTimeout := context.WithTimeout(ctx, deadline)
+	defer cancelTimeout()
+	runCtx, cancel := context.WithCancel(timeoutCtx)
 	defer cancel()
 	opt := engine.RunOptions{
 		KeepGoing:  env.KeepGoing,

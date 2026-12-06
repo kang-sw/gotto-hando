@@ -273,10 +273,15 @@ func TestCancelledContextStopsRunAndReleasesHeldKeys(t *testing.T) {
 	}
 	sum := engine.Run(ctx, be, seq, opt)
 
-	// Results: [ok(kd), skip, skip, warn(auto-released shift)] - releaseAll
-	// appends its own warn result for the key it releases (help.txt:566).
-	if got := statuses(sum); len(got) != 4 || got[0] != "ok" || got[1] != "skip" || got[2] != "skip" || got[3] != "warn" {
-		t.Fatalf("statuses = %v, want [ok skip skip warn]", got)
+	// Results: [ok(kd), err(k[]a, E_CANCELED), skip(k[]b), warn(auto-released shift)]
+	if got := statuses(sum); len(got) != 4 || got[0] != "ok" || got[1] != "err" || got[2] != "skip" || got[3] != "warn" {
+		t.Fatalf("statuses = %v, want [ok err skip warn]", got)
+	}
+	if sum.Results[1].ErrCode != output.ECanceled {
+		t.Fatalf("Results[1].ErrCode = %s, want %s", sum.Results[1].ErrCode, output.ECanceled)
+	}
+	if sum.Exit != output.ExitRuntimeFailure {
+		t.Fatalf("exit = %d, want %d", sum.Exit, output.ExitRuntimeFailure)
 	}
 	if sum.HeldReleased != 1 {
 		t.Fatalf("held_released = %d, want 1", sum.HeldReleased)

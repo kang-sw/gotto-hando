@@ -14,15 +14,15 @@ import (
 // are needed.
 type clock interface {
 	now() time.Time
-	sleep(ctx context.Context, d time.Duration)
+	sleep(ctx context.Context, d time.Duration) error
 }
 
 // realClock backs clock with the wall clock and the context-aware sleepCtx
 // the rest of the engine already uses.
 type realClock struct{}
 
-func (realClock) now() time.Time                             { return time.Now() }
-func (realClock) sleep(ctx context.Context, d time.Duration) { sleepCtx(ctx, d) }
+func (realClock) now() time.Time                                   { return time.Now() }
+func (realClock) sleep(ctx context.Context, d time.Duration) error { return sleepCtx(ctx, d) }
 
 // windowPollInterval is win[wait=DUR]'s fixed poll cadence (help.txt WINDOW
 // SELECTORS :295-296: "win[wait=DUR] polls every 100ms").
@@ -38,6 +38,9 @@ const windowPollInterval = 100 * time.Millisecond
 func pollForWindow(ctx context.Context, waitMS int, clk clock, query func() ([]backend.Window, error)) ([]backend.Window, error) {
 	deadline := clk.now().Add(time.Duration(waitMS) * time.Millisecond)
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		wins, err := query()
 		if err != nil {
 			return nil, err
@@ -53,7 +56,9 @@ func pollForWindow(ctx context.Context, waitMS int, clk clock, query func() ([]b
 		if rem := deadline.Sub(now); rem < wait {
 			wait = rem
 		}
-		clk.sleep(ctx, wait)
+		if err := clk.sleep(ctx, wait); err != nil {
+			return nil, err
+		}
 	}
 }
 
@@ -81,11 +86,19 @@ func runFrameSeries(ctx context.Context, n, intervalMS int, start time.Time, clk
 	interval := time.Duration(intervalMS) * time.Millisecond
 	results := make([]frameResult, 0, n)
 	for i := 0; i < n; i++ {
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
 		scheduled := start.Add(time.Duration(i) * interval)
 		if i > 0 {
 			if d := scheduled.Sub(clk.now()); d > 0 {
-				clk.sleep(ctx, d)
+				if err := clk.sleep(ctx, d); err != nil {
+					return results, err
+				}
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return results, err
 		}
 		actual := clk.now()
 		if err := shoot(i); err != nil {

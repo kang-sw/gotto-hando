@@ -31,6 +31,9 @@ const wheelDelta = 120
 // down across subsequent WM_MOUSEMOVE messages - there is no separate
 // wire-level "dragged" event type to choose (ticket Codebase Findings).
 func (b *Backend) MouseMove(ctx context.Context, p backend.Point, dur time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	from, _ := b.MousePos(ctx)
 	if dur <= 0 {
 		return postMoveEvent(p)
@@ -40,13 +43,18 @@ func (b *Backend) MouseMove(ctx context.Context, p backend.Point, dur time.Durat
 		steps = 1
 	}
 	for i := 1; i <= steps; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		t := float64(i) / float64(steps)
 		cur := backend.Point{X: from.X + (p.X-from.X)*t, Y: from.Y + (p.Y-from.Y)*t}
 		if err := postMoveEvent(cur); err != nil {
 			return err
 		}
 		if i < steps {
-			sleepCtx(ctx, moveInterval)
+			if err := sleepCtx(ctx, moveInterval); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -150,6 +158,9 @@ func buttonFlag(bt backend.Button, down bool) uint32 {
 // backend.Backend signature that the engine's GOOS-agnostic page-height
 // resolution threads through.
 func (b *Backend) Scroll(ctx context.Context, dir backend.Dir, ticks int, by backend.ScrollUnit, pageHeightPixels int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	amount := scrollAmount(ticks, by)
 	switch dir {
 	case "up":

@@ -215,6 +215,7 @@ func TestAbortExit(t *testing.T) {
 		{EClipboard, 4},
 		{EExec, 4},
 		{ETimeout, 4},
+		{ECanceled, 4},
 		{EUnknown, 4},
 		{ESyntax, 4},
 	}

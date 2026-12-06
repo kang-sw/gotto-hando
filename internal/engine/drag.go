@@ -31,9 +31,11 @@ func (st *engineState) doDrag(ctx context.Context, op *ir.Op) error {
 	if err := st.be.ButtonDown(ctx, b); err != nil {
 		return err
 	}
-	// Always release the button, even on a mid-drag failure.
+	// Always release the button, even on a mid-drag failure or canceled ctx.
 	err = st.dragPath(ctx, op)
-	if upErr := st.be.ButtonUp(ctx, b); upErr != nil && err == nil {
+	cctx, cancel := cleanupCtx()
+	defer cancel()
+	if upErr := st.be.ButtonUp(cctx, b); upErr != nil && err == nil {
 		err = upErr
 	}
 	return err
@@ -47,6 +49,9 @@ func (st *engineState) dragPath(ctx context.Context, op *ir.Op) error {
 	}
 	per := total / time.Duration(segments)
 	for i := 1; i < len(op.Points); i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		p, err := st.resolve(ctx, op.Points[i])
 		if err != nil {
 			return err

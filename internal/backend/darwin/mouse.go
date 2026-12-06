@@ -68,6 +68,9 @@ func mouseButtonNum(b backend.Button) uint32 {
 // posts *Dragged events instead of MouseMoved so apps see a continuous
 // drag rather than a move-teleport-move sequence.
 func (b *Backend) MouseMove(ctx context.Context, p backend.Point, dur time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	from, _ := b.MousePos(ctx)
 	if dur <= 0 {
 		return b.postMoveEvent(p)
@@ -77,13 +80,18 @@ func (b *Backend) MouseMove(ctx context.Context, p backend.Point, dur time.Durat
 		steps = 1
 	}
 	for i := 1; i <= steps; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		t := float64(i) / float64(steps)
 		cur := backend.Point{X: from.X + (p.X-from.X)*t, Y: from.Y + (p.Y-from.Y)*t}
 		if err := b.postMoveEvent(cur); err != nil {
 			return err
 		}
 		if i < steps {
-			sleepCtx(ctx, moveInterval)
+			if err := sleepCtx(ctx, moveInterval); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -197,6 +205,9 @@ func (b *Backend) nextClickState(bt backend.Button) int {
 // current window, else the primary display) and threaded in as
 // pageHeightPixels, so windows Phase 2 reuses the same semantics.
 func (b *Backend) Scroll(ctx context.Context, dir backend.Dir, ticks int, by backend.ScrollUnit, pageHeightPixels int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	units, amount := scrollUnitsAndAmount(ticks, by, pageHeightPixels)
 	var vertical, horizontal int32
 	switch dir {

@@ -22,9 +22,13 @@ type fakeClock struct {
 
 func (c *fakeClock) now() time.Time { return c.t }
 
-func (c *fakeClock) sleep(_ context.Context, d time.Duration) {
+func (c *fakeClock) sleep(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.sleeps = append(c.sleeps, d)
 	c.t = c.t.Add(d + c.jitter)
+	return ctx.Err()
 }
 
 func msDur(ms int) time.Duration { return time.Duration(ms) * time.Millisecond }

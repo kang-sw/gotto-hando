@@ -22,10 +22,8 @@ import (
 // document plus this extra object, e.g. {"deadline_ms":5000,
 // "keep_going":true,"quiet":false,"cap_on_error":false}.
 //
-// DeadlineMS is decoded for wire completeness but not enforced -
-// --timeout/deadline_ms enforcement is not wired into engine.Run anywhere
-// in this codebase today (a pre-existing gap, not a Phase 0 regression;
-// ticket Out of Scope).
+// DeadlineMS is enforced as a whole-run timeout by Session.Handle (defaulting
+// to 300s when <= 0 for backward compatibility with v0.2.0 clients).
 type RunEnvelope struct {
 	DeadlineMS int  `json:"deadline_ms"`
 	KeepGoing  bool `json:"keep_going"`

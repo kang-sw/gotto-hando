@@ -101,10 +101,16 @@ func (b *Backend) KeyUp(ctx context.Context, key string) error {
 // - every other rune goes through CGEventKeyboardSetUnicodeString so it
 // bypasses layout/IME entirely (help-macos.txt CAVEATS).
 func (b *Backend) TypeText(ctx context.Context, s string, interval time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := b.checkSecureInput(); err != nil {
 		return err
 	}
 	for _, r := range s {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var err error
 		switch r {
 		case '\n':
@@ -117,7 +123,9 @@ func (b *Backend) TypeText(ctx context.Context, s string, interval time.Duration
 		if err != nil {
 			return err
 		}
-		sleepCtx(ctx, interval)
+		if err := sleepCtx(ctx, interval); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -163,14 +171,16 @@ func (b *Backend) postUnicodeRune(r rune) error {
 // internal/engine's timing.go helper; duplicated here (rather than
 // exported from engine) because backend must not import engine (engine
 // imports backend, not the reverse, CONCEPT.md ch.8.2).
-func sleepCtx(ctx context.Context, d time.Duration) {
+func sleepCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
-		return
+		return ctx.Err()
 	}
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
+		return ctx.Err()
 	case <-t.C:
+		return nil
 	}
 }

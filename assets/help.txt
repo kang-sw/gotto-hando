@@ -61,6 +61,13 @@ grep for it.
                      remote process, which enforces it; the local side also
                      kills ssh at deadline + 5s. Expiry is err E_TIMEOUT on
                      the running line and exit 1, never exit 5.
+  --cancel-on-stdin-eof
+                     cancel the running sequence when stdin reaches EOF
+                     (useful when a parent process signals cancellation by
+                     closing the child's stdin pipe). Requires positional
+                     [line ...] or -f <file>; combining with -f - or implicit
+                     piped stdin fails with E_VALIDATE (exit 2). Never
+                     forwarded to a remote <dest> (cancels local ssh instead).
   --ping             connect and check permissions/session only (= qinfo).
   -q, --quiet        omit `ok` lines. err/warn lines, query results and
                      capture lines are still printed.
@@ -112,9 +119,9 @@ grep for it.
   Forwarded to the remote process when <dest> is not `local`: --jsonl,
   --inline-captures and --expect-version <local version> (always); -q,
   --delay, --timeout, -k, --cap-on-error, --request-perms (when given).
-  Applied locally only: --out, --remote-bin. --check and --ir finish
-  locally and never start ssh. The sequence itself travels on the remote
-  process's stdin (DESTINATIONS).
+  Applied locally only: --out, --remote-bin, --cancel-on-stdin-eof. --check
+  and --ir finish locally and never start ssh. The sequence itself travels on
+  the remote process's stdin (DESTINATIONS).
 
 == QUICK START ==
   $ gotto-hando local 'win[]Safari' 'k[m]l' 'txt[]example.com\n' \
@@ -746,12 +753,16 @@ grep for it.
   E_EXEC        exec exit != 0 without noerr, spawn failure, open failure
   E_TIMEOUT     exec timeout= or --timeout expired (the run still ends
                 with a normal done line, exit 1)
+  E_CANCELED    run canceled by signal (Ctrl-C / SIGTERM) or
+                --cancel-on-stdin-eof (held keys released, normal done line,
+                exit 1)
   E_UNKNOWN     anything else
 
 == EXIT CODES ==
   0  every line ok
   1  one or more lines failed at run time (some input was executed;
-     includes --timeout expiry: E_TIMEOUT, held keys released)
+     includes --timeout expiry (E_TIMEOUT) and graceful cancellation
+     (E_CANCELED), held keys released)
   2  syntax/validation error, -f mixed with [line ...], or an option the
      platform does not support (nothing ran; from a <dest> as abort
      E_VALIDATE)

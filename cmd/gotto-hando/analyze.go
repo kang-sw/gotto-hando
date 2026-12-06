@@ -3,12 +3,53 @@ package main
 import (
 	"fmt"
 	"io"
+	"math"
 	"sort"
+	"time"
 
 	"github.com/kang-sw/gotto-hando/internal/ir"
 	"github.com/kang-sw/gotto-hando/internal/output"
 	"github.com/kang-sw/gotto-hando/internal/syntax"
 )
+
+const maxTimeoutMS = math.MaxInt64 / int64(time.Millisecond)
+
+// validateTimeout parses --timeout (default 300s / 300000ms). Non-empty values
+// must be valid positive durations under DURATIONS grammar (syntax.ParseDurationMS).
+func validateTimeout(raw string) (int, error) {
+	if raw == "" {
+		return defaultTimeoutMS, nil
+	}
+	ms, ok := syntax.ParseDurationMS(raw)
+	if !ok || ms <= 0 || int64(ms) > maxTimeoutMS {
+		return 0, fmt.Errorf("invalid --timeout %q: must be a positive duration", raw)
+	}
+	return ms, nil
+}
+
+// resolvedTimeoutMS returns the validated timeout in milliseconds for opts,
+// falling back to defaultTimeoutMS (300000) for callers (such as unit tests)
+// that construct parsedOptions directly without running validateTimeout.
+func resolvedTimeoutMS(opts parsedOptions) int {
+	if opts.TimeoutMS > 0 {
+		return opts.TimeoutMS
+	}
+	if opts.Timeout != "" {
+		if ms, ok := syntax.ParseDurationMS(opts.Timeout); ok && ms > 0 && int64(ms) <= maxTimeoutMS {
+			return ms
+		}
+	}
+	return defaultTimeoutMS
+}
+
+// validateCancelOnStdinEOF rejects --cancel-on-stdin-eof whenever sequence
+// input comes from stdin (-f - or implicit piped stdin).
+func validateCancelOnStdinEOF(opts parsedOptions, usedStdin bool) error {
+	if opts.CancelOnStdinEOF && usedStdin {
+		return fmt.Errorf("--cancel-on-stdin-eof requires positional lines or -f <file>")
+	}
+	return nil
+}
 
 // parseAndValidate is EXECUTION steps 1-2 (help.txt:464-471): parse ->
 // inline [f] files -> static validate. Shared by --check/--ir (analyze)

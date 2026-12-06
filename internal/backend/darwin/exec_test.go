@@ -144,6 +144,46 @@ func TestExecShellRunsLoginShell(t *testing.T) {
 	}
 }
 
+func TestExecParentCancelAndDeadlineReturnCtxErr(t *testing.T) {
+	b := &Backend{}
+
+	t.Run("parent cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+		}()
+		start := time.Now()
+		_, err := b.Exec(ctx, backend.ExecReq{
+			Shell:   true,
+			Cmd:     "sleep 5",
+			Timeout: 5 * time.Second,
+		})
+		if err != context.Canceled {
+			t.Fatalf("Exec() err = %v, want context.Canceled", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("Exec() took %s, want prompt kill on cancel", elapsed)
+		}
+	})
+
+	t.Run("parent deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := b.Exec(ctx, backend.ExecReq{
+			Argv:    []string{"/bin/sleep", "5"},
+			Timeout: 5 * time.Second,
+		})
+		if err != context.DeadlineExceeded {
+			t.Fatalf("Exec() err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("Exec() took %s, want prompt kill on deadline", elapsed)
+		}
+	})
+}
+
 func strSliceEqual(a, b []string) bool {
 	if len(a) != len(b) {
 		return false

@@ -38,6 +38,7 @@ var optDefs = []optDef{
 	{"--ir", "", optFlag, true},
 	{"--cap-on-error", "", optFlag, true},
 	{"--timeout", "", optValue, true},
+	{"--cancel-on-stdin-eof", "", optFlag, true},
 	{"--ping", "", optFlag, true},
 	{"--quiet", "-q", optFlag, true},
 	{"--remote-bin", "", optValue, true},
@@ -77,9 +78,11 @@ type parsedOptions struct {
 	JSONL      bool
 	Check      bool
 	IR         bool
-	CapOnError bool
-	Timeout    string
-	Ping       bool
+	CapOnError       bool
+	Timeout          string
+	TimeoutMS        int
+	CancelOnStdinEOF bool
+	Ping             bool
 	Quiet      bool
 	KeepGoing  bool
 
@@ -139,6 +142,8 @@ func parseArgs(args []string) (parsedOptions, error) {
 				o.CapOnError = true
 			case "--timeout":
 				o.Timeout = val
+			case "--cancel-on-stdin-eof":
+				o.CancelOnStdinEOF = true
 			case "--ping":
 				o.Ping = true
 			case "--quiet":

@@ -706,3 +706,101 @@ func TestHandleRequestPermsNilCallbackAborts(t *testing.T) {
 		t.Errorf("abort code = %q, want E_VALIDATE", code)
 	}
 }
+
+// (k) Session.Handle enforces RunEnvelope.DeadlineMS: a run exceeding it
+// reports E_TIMEOUT, releases held keys under a fresh cleanup context, emits
+// done with err=1 and held_released=1.
+func TestHandleEnforcesDeadlineMS(t *testing.T) {
+	seq := parseSeq(t, "kd[]shift", "sleep[]2s", "k[]a")
+	be := &dryrun.Backend{}
+	sess := &bridge.Session{Backend: be}
+
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		sess.Handle(context.Background(), server)
+		close(done)
+	}()
+	go writeRequest(t, client, seq, bridge.RunEnvelope{DeadlineMS: 60})
+
+	events := readEvents(t, client)
+	<-done
+
+	// Expect: start, ok(kd), err(sleep E_TIMEOUT), skip(k), warn(auto-release), done.
+	if len(events) != 6 {
+		t.Fatalf("events = %+v, want 6 (start, ok, err, skip, warn, done)", events)
+	}
+	if events[2].Status != "err" || events[2].raw["code"] != "E_TIMEOUT" {
+		t.Fatalf("events[2] = %+v, want err/E_TIMEOUT", events[2])
+	}
+	if events[3].Status != "skip" {
+		t.Fatalf("events[3] = %+v, want skip", events[3])
+	}
+	if events[4].Status != "warn" || events[4].Cmd != "kd" {
+		t.Fatalf("events[4] = %+v, want warn/kd", events[4])
+	}
+	if events[5].Event != "done" || events[5].raw["err"] != float64(1) || events[5].raw["held_released"] != float64(1) {
+		t.Fatalf("events[5] = %+v, want done with err=1 held_released=1", events[5])
+	}
+}
+
+// (l) Session.Handle with DeadlineMS == 0 (v0.2.0 client compatibility) falls
+// back to the default 300s deadline and succeeds cleanly.
+func TestHandleZeroDeadlineCompat(t *testing.T) {
+	seq := parseSeq(t, "k[]a")
+	be := &dryrun.Backend{}
+	sess := &bridge.Session{Backend: be}
+
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		sess.Handle(context.Background(), server)
+		close(done)
+	}()
+	go writeRequest(t, client, seq, bridge.RunEnvelope{DeadlineMS: 0})
+
+	events := readEvents(t, client)
+	<-done
+
+	if len(events) != 3 || events[1].Status != "ok" || events[2].Event != "done" {
+		t.Fatalf("events = %+v, want start, ok, done", events)
+	}
+}
+
+// (m) Parent context cancellation during Session.Handle (bridge shutdown via
+// SIGINT/SIGTERM) cancels the in-flight run with E_CANCELED and releases held
+// keys before returning.
+func TestHandleParentContextCancel(t *testing.T) {
+	seq := parseSeq(t, "kd[]shift", "sleep[]2s", "k[]a")
+	be := &dryrun.Backend{}
+	sess := &bridge.Session{Backend: be}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		sess.Handle(ctx, server)
+		close(done)
+	}()
+	go writeRequest(t, client, seq, bridge.RunEnvelope{DeadlineMS: 5000})
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		cancel()
+	}()
+
+	events := readEvents(t, client)
+	<-done
+
+	if len(events) != 6 {
+		t.Fatalf("events = %+v, want 6 (start, ok, err, skip, warn, done)", events)
+	}
+	if events[2].Status != "err" || events[2].raw["code"] != "E_CANCELED" {
+		t.Fatalf("events[2] = %+v, want err/E_CANCELED", events[2])
+	}
+	if events[4].Status != "warn" || events[4].Cmd != "kd" {
+		t.Fatalf("events[4] = %+v, want warn/kd", events[4])
+	}
+	if events[5].Event != "done" || events[5].raw["err"] != float64(1) || events[5].raw["held_released"] != float64(1) {
+		t.Fatalf("events[5] = %+v, want done with err=1 held_released=1", events[5])
+	}
+}

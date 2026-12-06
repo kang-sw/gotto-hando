@@ -49,11 +49,20 @@ func boundsAwareCode(err error) output.ErrorCode {
 func (st *engineState) pressMods(ctx context.Context, mods []string) (func(), error) {
 	var pressed []string
 	release := func() {
+		if len(pressed) == 0 {
+			return
+		}
+		cctx, cancel := cleanupCtx()
+		defer cancel()
 		for i := len(pressed) - 1; i >= 0; i-- {
-			_ = st.be.KeyUp(ctx, pressed[i])
+			_ = st.be.KeyUp(cctx, pressed[i])
 		}
 	}
 	for _, m := range mods {
+		if err := ctx.Err(); err != nil {
+			release()
+			return func() {}, err
+		}
 		if err := st.be.KeyDown(ctx, m); err != nil {
 			release()
 			return func() {}, err
@@ -74,22 +83,40 @@ func (st *engineState) doKey(ctx context.Context, op *ir.Op) error {
 	gap := time.Duration(op.GapMS) * time.Millisecond
 	for r := 0; r < op.Repeat; r++ {
 		for _, chord := range op.Keys {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			var down []string
 			for _, k := range chord {
 				if err := st.be.KeyDown(ctx, k); err != nil {
-					for i := len(down) - 1; i >= 0; i-- {
-						_ = st.be.KeyUp(ctx, down[i])
+					if len(down) > 0 {
+						cctx, cancel := cleanupCtx()
+						for i := len(down) - 1; i >= 0; i-- {
+							_ = st.be.KeyUp(cctx, down[i])
+						}
+						cancel()
 					}
 					return err
 				}
 				down = append(down, k)
 			}
 			for i := len(down) - 1; i >= 0; i-- {
-				if err := st.be.KeyUp(ctx, down[i]); err != nil {
+				upCtx := ctx
+				var cancel context.CancelFunc
+				if ctx.Err() != nil {
+					upCtx, cancel = cleanupCtx()
+				}
+				err := st.be.KeyUp(upCtx, down[i])
+				if cancel != nil {
+					cancel()
+				}
+				if err != nil {
 					return err
 				}
 			}
-			sleepCtx(ctx, gap)
+			if err := sleepCtx(ctx, gap); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -111,13 +138,27 @@ func (st *engineState) doClick(ctx context.Context, op *ir.Op) error {
 	b := backend.Button(op.Button)
 	gap := time.Duration(op.GapMS) * time.Millisecond
 	for i := 0; i < op.Count; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := st.be.ButtonDown(ctx, b); err != nil {
 			return err
 		}
-		if err := st.be.ButtonUp(ctx, b); err != nil {
+		upCtx := ctx
+		var cancel context.CancelFunc
+		if ctx.Err() != nil {
+			upCtx, cancel = cleanupCtx()
+		}
+		upErr := st.be.ButtonUp(upCtx, b)
+		if cancel != nil {
+			cancel()
+		}
+		if upErr != nil {
+			return upErr
+		}
+		if err := sleepCtx(ctx, gap); err != nil {
 			return err
 		}
-		sleepCtx(ctx, gap)
 	}
 	return nil
 }

@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/kang-sw/gotto-hando/assets"
@@ -39,24 +42,16 @@ import (
 //  9. collect lines and parse/inline/validate them for every remaining
 //     invocation (both dest == "local" and dest != "local" need the same
 //     local parse - the failure contract is identical to step 8's).
-//     dest == "local": build the platform backend (darwin; every other
-//     GOOS still aborts E_VALIDATE, dispatch_other.go/dispatch_dryrun.go)
-//     and run engine.Run against it, printing Preflight aborts or the
-//     normal start/result/done stream (--jsonl streams each result as
-//     computed; plain buffers until the run finishes, unchanged).
+//     dest == "local": build the platform backend (darwin/windows; every
+//     other GOOS still aborts E_VALIDATE, dispatch_other.go/dispatch_dryrun.go)
+//     and run engine.Run against it, printing Preflight aborts or streaming
+//     the start/result/done sequence in both --jsonl and plain modes under
+//     signal, --cancel-on-stdin-eof, and --timeout cancellation.
 //     dest != "local" (including "", now that a missing dest is no
 //     longer special-cased): internal/remote's ssh wrapper
 //     (cmd/gotto-hando/remote.go's runRemote, 260908-feat-remote-ssh
 //     Phase 1) - help-remote.txt HOW IT WORKS, help.txt DESTINATIONS
 //     :830-864.
-//
-// Phase 3 (260907-feat-darwin-backend Phase 1) wired the darwin backend
-// behind dest=="local"; --timeout deadline enforcement for a direct local
-// run stays inert (context.Background() is passed to engine.Run) and
-// -q/--out/-k/--cap-on-error are read from opts but otherwise as
-// documented; --delay seeds the IR defaults. 260908-feat-remote-ssh Phase
-// 1 enforces --timeout (+5s grace) for the dest != "local" ssh wrapper
-// only (remote.go's sshDeadline).
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	for _, a := range args {
 		switch a {
@@ -105,6 +100,20 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runBridge(opts, stdout, stderr, abort)
 	}
 
+	validationFail := func(msg string) int {
+		if opts.Check || opts.IR {
+			_ = output.WriteAbortEvent(stderr, false, output.EValidate, msg)
+			return output.ExitValidation
+		}
+		return abort(output.EValidate, msg)
+	}
+
+	timeoutMS, err := validateTimeout(opts.Timeout)
+	if err != nil {
+		return validationFail(err.Error())
+	}
+	opts.TimeoutMS = timeoutMS
+
 	// --remote-bin only matters once ssh is actually spawned (dest !=
 	// "local"); `local --remote-bin ...` keeps its pre-260908-feat-
 	// remote-ssh usage-error message (help.txt "--remote-bin PATH <dest>
@@ -114,7 +123,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if opts.RequestPerms {
 		if opts.Dest != "local" {
-			return runRemoteRequestPerms(opts, stdout, stderr, abort)
+			return runRemoteRequestPerms(opts, stdin, stdout, stderr, abort)
 		}
 		return requestPerms(opts, stdout, stderr, abort)
 	}
@@ -123,19 +132,29 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return abort(output.EValidate, "-f and [line ...] cannot be mixed")
 	}
 
+	if opts.CancelOnStdinEOF && willUseStdin(opts.File, opts.HasFile, opts.Lines, stdin) {
+		return validationFail(validateCancelOnStdinEOF(opts, true).Error())
+	}
+
 	if opts.Check || opts.IR {
-		lines, err := collectLines(opts.File, opts.HasFile, opts.Lines, stdin)
+		lines, usedStdin, err := collectLines(opts.File, opts.HasFile, opts.Lines, stdin)
 		if err != nil {
 			fmt.Fprintf(stderr, "usage error: %v\n", err)
 			return output.ExitValidation
 		}
+		if err := validateCancelOnStdinEOF(opts, usedStdin); err != nil {
+			return validationFail(err.Error())
+		}
 		return analyze(opts, lines, stdout, stderr)
 	}
 
-	lines, err := collectLines(opts.File, opts.HasFile, opts.Lines, stdin)
+	lines, usedStdin, err := collectLines(opts.File, opts.HasFile, opts.Lines, stdin)
 	if err != nil {
 		fmt.Fprintf(stderr, "usage error: %v\n", err)
 		return output.ExitValidation
+	}
+	if err := validateCancelOnStdinEOF(opts, usedStdin); err != nil {
+		return validationFail(err.Error())
 	}
 	seq, diags := parseAndValidate(opts, lines)
 	if len(diags) > 0 {
@@ -153,23 +172,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		// forwardToBridge prints its own start object; it is unaffected by the
 		// dest!="local" ssh transport.
 		if shouldForwardToBridge(seq) {
-			return forwardToBridge(opts, seq, stdout, stderr, abort)
+			clientCtx, stopClient := newRunCancelContext(opts, stdin)
+			defer stopClient()
+			return forwardToBridge(clientCtx, opts, seq, stdout, stderr, abort)
 		}
 
 		outDir := output.DefaultOutDir(opts.Out, opts.Dest, newRunID())
 
-		// --jsonl prints "start" right after parse/validate, before
-		// Preflight/the backend even exists, and streams each result as
-		// it is computed (engine.RunOptions.OnResult) - this is what lets
-		// the ssh-spawned remote (this exact `local --jsonl ...` code
-		// path) let its caller (runRemote) tell "process died before
-		// start" (exit 3) apart from "aborted after start" (exit 4) or
-		// "connection lost after start" (exit 5). Plain mode keeps its
-		// original fully-buffered shape below (output.WriteAbort already
-		// never prints an early "out" line on abort, so this restructure
-		// changes only timing, never bytes, for a direct `local` run in
-		// either mode - 260908-feat-remote-ssh Phase 1's byte-identity
-		// guardrail).
 		if opts.JSONL {
 			_ = output.WriteStart(stdout, true, opts.Dest, outDir)
 			be, err := newLocalBackend()
@@ -177,26 +186,16 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				_ = output.WriteAbortEvent(stdout, true, output.EValidate, err.Error())
 				return output.AbortExit(output.EValidate)
 			}
-			// A cancelable ctx, cancelled the moment a result write to stdout
-			// fails (broken pipe / EOF on the far side) - mirrors
-			// internal/bridge/session.go's identical pattern exactly (Phase
-			// 0). This is what makes stdout EOF mid-run on the ssh-spawned
-			// remote (this exact `local --jsonl` path) stop the engine
-			// promptly instead of blindly finishing every remaining op on a
-			// dead connection: engine.Run's per-op ctx.Err() check skips
-			// the rest as "skip", and its unconditional end-of-run
-			// releaseAll still releases held keys/buttons either way
-			// (260908-feat-remote-ssh Phase 1 review T3). Plain mode is
-			// untouched - it has no per-result write to fail against until
-			// the whole run has already finished.
-			runCtx, cancel := context.WithCancel(context.Background())
-			defer cancel()
+			baseCtx, stopBase := newLocalRunContext(opts, stdin)
+			defer stopBase()
+			runCtx, cancelWrite := context.WithCancel(baseCtx)
+			defer cancelWrite()
 			sum := engine.Run(runCtx, be, seq, engine.RunOptions{
 				KeepGoing: opts.KeepGoing, CapOnError: opts.CapOnError,
 				OutDir: outDir, InlineCaptures: opts.InlineCaptures,
 				OnResult: func(r output.Result) {
 					if werr := output.WriteResult(stdout, true, opts.Quiet, r); werr != nil {
-						cancel()
+						cancelWrite()
 					}
 				},
 			})
@@ -212,17 +211,27 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if err != nil {
 			return abort(output.EValidate, err.Error())
 		}
-		sum := engine.Run(context.Background(), be, seq, engine.RunOptions{
+		baseCtx, stopBase := newLocalRunContext(opts, stdin)
+		defer stopBase()
+		runCtx, cancelWrite := context.WithCancel(baseCtx)
+		defer cancelWrite()
+		sum := engine.Run(runCtx, be, seq, engine.RunOptions{
 			KeepGoing: opts.KeepGoing, CapOnError: opts.CapOnError,
 			OutDir: outDir, InlineCaptures: opts.InlineCaptures,
+			OnStart: func() {
+				if werr := output.WriteStart(stdout, false, opts.Dest, outDir); werr != nil {
+					cancelWrite()
+				}
+			},
+			OnResult: func(r output.Result) {
+				if werr := output.WriteResult(stdout, false, opts.Quiet, r); werr != nil {
+					cancelWrite()
+				}
+			},
 		})
 		if sum.Aborted {
-			return abort(sum.AbortCode, sum.AbortMsg)
-		}
-
-		_ = output.WriteStart(stdout, false, opts.Dest, outDir)
-		for _, r := range sum.Results {
-			_ = output.WriteResult(stdout, false, opts.Quiet, r)
+			_ = output.WriteAbortEvent(stderr, false, sum.AbortCode, sum.AbortMsg)
+			return sum.Exit
 		}
 		_ = output.WriteDone(stdout, false, sum.Done)
 		return sum.Exit
@@ -232,7 +241,52 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// wrapper (help-remote.txt HOW IT WORKS, help.txt DESTINATIONS
 	// :830-864) instead of the old "remote destinations not implemented"
 	// stub.
-	return runRemote(opts, seq, lines, stdout, stderr, abort)
+	return runRemote(opts, seq, lines, stdin, stdout, stderr, abort)
+}
+
+// watchStdinEOF cancels the returned context as soon as reading r returns EOF
+// or any error. Used when --cancel-on-stdin-eof is set.
+func watchStdinEOF(parent context.Context, r io.Reader) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	go func() {
+		var buf [256]byte
+		for {
+			_, err := r.Read(buf[:])
+			if err != nil {
+				cancel()
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+		}
+	}()
+	return ctx, cancel
+}
+
+// newRunCancelContext builds the base signal + optional stdin-EOF cancellation
+// context shared by direct local, bridge-forwarded, and remote ssh runs.
+func newRunCancelContext(opts parsedOptions, stdin io.Reader) (context.Context, context.CancelFunc) {
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	if !opts.CancelOnStdinEOF {
+		return sigCtx, stopSig
+	}
+	stdinCtx, cancelStdin := watchStdinEOF(sigCtx, stdin)
+	return stdinCtx, func() {
+		cancelStdin()
+		stopSig()
+	}
+}
+
+// newLocalRunContext wraps newRunCancelContext with the validated whole-run
+// --timeout deadline (default 300s).
+func newLocalRunContext(opts parsedOptions, stdin io.Reader) (context.Context, context.CancelFunc) {
+	baseCtx, stopBase := newRunCancelContext(opts, stdin)
+	timeoutCtx, cancelTimeout := context.WithTimeout(baseCtx, time.Duration(resolvedTimeoutMS(opts))*time.Millisecond)
+	return timeoutCtx, func() {
+		cancelTimeout()
+		stopBase()
+	}
 }
 
 // newRunID generates the "<run-id>" path component used only to populate

@@ -11,7 +11,6 @@ import (
 	"github.com/kang-sw/gotto-hando/internal/ir"
 	"github.com/kang-sw/gotto-hando/internal/output"
 	"github.com/kang-sw/gotto-hando/internal/remote"
-	"github.com/kang-sw/gotto-hando/internal/syntax"
 )
 
 // defaultTimeoutMS is --timeout's default (help.txt OPTIONS :56-59,
@@ -36,13 +35,7 @@ func remoteBinName(opts parsedOptions) string {
 // grace (help.txt ERROR POLICY "Connection loss", help-remote.txt HOW IT
 // WORKS "the local side additionally kills ssh at deadline + 5s").
 func sshDeadline(opts parsedOptions) time.Duration {
-	ms := defaultTimeoutMS
-	if opts.Timeout != "" {
-		if v, ok := syntax.ParseDurationMS(opts.Timeout); ok {
-			ms = v
-		}
-	}
-	return time.Duration(ms)*time.Millisecond + 5*time.Second
+	return time.Duration(resolvedTimeoutMS(opts))*time.Millisecond + 5*time.Second
 }
 
 // forwardOptionsFrom adapts parsedOptions into internal/remote's
@@ -104,7 +97,7 @@ func waitForStart(scanner *bufio.Scanner) (remote.StartEvent, bool) {
 // spawn ssh, relay the remote JSONL stream in the caller's chosen format,
 // decoding captures/qclip[f] to local files and restoring err src from
 // the local parse.
-func runRemote(opts parsedOptions, seq *ir.Sequence, lines []string, stdout, stderr io.Writer, abort func(output.ErrorCode, string) int) int {
+func runRemote(opts parsedOptions, seq *ir.Sequence, lines []string, stdin io.Reader, stdout, stderr io.Writer, abort func(output.ErrorCode, string) int) int {
 	rewritten, qclips, diags := remote.Rewrite(lines, seq)
 	if len(diags) > 0 {
 		writeDiagnostics(stderr, diags)
@@ -112,7 +105,9 @@ func runRemote(opts parsedOptions, seq *ir.Sequence, lines []string, stdout, std
 	}
 
 	args := sshArgs(opts, forwardOptionsFrom(opts, false))
-	ctx, cancel := context.WithTimeout(context.Background(), sshDeadline(opts))
+	cancelCtx, stopCancel := newRunCancelContext(opts, stdin)
+	defer stopCancel()
+	ctx, cancel := context.WithTimeout(cancelCtx, sshDeadline(opts))
 	defer cancel()
 
 	stdinText := strings.Join(rewritten, "\n")
@@ -251,9 +246,11 @@ func runRemote(opts parsedOptions, seq *ir.Sequence, lines []string, stdout, std
 // WINDOWS): same spawn/start-wait shape as runRemote, but with no stdin
 // sequence and a "perms" terminal event instead of "done"
 // (help.txt JSONL "--request-perms" :617-619).
-func runRemoteRequestPerms(opts parsedOptions, stdout, stderr io.Writer, abort func(output.ErrorCode, string) int) int {
+func runRemoteRequestPerms(opts parsedOptions, stdin io.Reader, stdout, stderr io.Writer, abort func(output.ErrorCode, string) int) int {
 	args := sshArgs(opts, forwardOptionsFrom(opts, true))
-	ctx, cancel := context.WithTimeout(context.Background(), sshDeadline(opts))
+	cancelCtx, stopCancel := newRunCancelContext(opts, stdin)
+	defer stopCancel()
+	ctx, cancel := context.WithTimeout(cancelCtx, sshDeadline(opts))
 	defer cancel()
 
 	cmd, scanner, err := startSSH(ctx, args, strings.NewReader(""), stderr)

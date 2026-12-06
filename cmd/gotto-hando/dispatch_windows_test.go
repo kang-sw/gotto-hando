@@ -83,7 +83,7 @@ func TestForwardToBridgePlainRelaysQueryResult(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := forwardToBridge(opts, seq, &stdout, &stderr, testAbort(&stderr))
+	code := forwardToBridge(context.Background(), opts, seq, &stdout, &stderr, testAbort(&stderr))
 	if code != output.ExitOK {
 		t.Fatalf("exit = %d, want 0 (stderr=%q)", code, stderr.String())
 	}
@@ -114,7 +114,7 @@ func TestForwardToBridgeJSONLRelaysVerbatim(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := forwardToBridge(opts, seq, &stdout, &stderr, testAbort(&stderr))
+	code := forwardToBridge(context.Background(), opts, seq, &stdout, &stderr, testAbort(&stderr))
 	if code != output.ExitOK {
 		t.Fatalf("exit = %d, want 0 (stderr=%q)", code, stderr.String())
 	}
@@ -173,7 +173,7 @@ func TestForwardToBridgePostStartDisconnectWritesUnknownDoneOnce(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := forwardToBridge(opts, seq, &stdout, &stderr, testAbort(&stderr))
+	code := forwardToBridge(context.Background(), opts, seq, &stdout, &stderr, testAbort(&stderr))
 	if code != output.ExitStateUnknown {
 		t.Fatalf("exit = %d, want %d (stderr=%q)", code, output.ExitStateUnknown, stderr.String())
 	}
@@ -208,7 +208,7 @@ func TestForwardToBridgePostStartDisconnectDoesNotCountAutoReleaseWarn(t *testin
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := forwardToBridge(opts, seq, &stdout, &stderr, testAbort(&stderr))
+	code := forwardToBridge(context.Background(), opts, seq, &stdout, &stderr, testAbort(&stderr))
 	if code != output.ExitStateUnknown {
 		t.Fatalf("exit = %d, want %d (stderr=%q)", code, output.ExitStateUnknown, stderr.String())
 	}
@@ -247,7 +247,7 @@ func TestForwardToBridgeDialFailureAborts(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := forwardToBridge(opts, seq, &stdout, &stderr, testAbort(&stderr))
+	code := forwardToBridge(context.Background(), opts, seq, &stdout, &stderr, testAbort(&stderr))
 	if code != output.ExitPreflight {
 		t.Fatalf("exit = %d, want %d (stderr=%q)", code, output.ExitPreflight, stderr.String())
 	}

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 
@@ -44,6 +45,6 @@ func shouldForwardToBridge(seq *ir.Sequence) bool {
 
 // forwardToBridge is unreachable here (shouldForwardToBridge is always
 // false); it exists only so dispatch.go compiles on every GOOS.
-func forwardToBridge(opts parsedOptions, seq *ir.Sequence, stdout, stderr io.Writer, abort func(output.ErrorCode, string) int) int {
+func forwardToBridge(_ context.Context, opts parsedOptions, seq *ir.Sequence, stdout, stderr io.Writer, abort func(output.ErrorCode, string) int) int {
 	return abort(output.EValidate, "session bridge not implemented")
 }

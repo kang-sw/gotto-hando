@@ -36,14 +36,16 @@ func delayFor(op *ir.Op, runningDelayMS int) time.Duration {
 	return time.Duration(runningDelayMS) * time.Millisecond
 }
 
-func sleepCtx(ctx context.Context, d time.Duration) {
+func sleepCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
-		return
+		return ctx.Err()
 	}
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
+		return ctx.Err()
 	case <-t.C:
+		return nil
 	}
 }

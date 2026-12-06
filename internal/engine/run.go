@@ -33,20 +33,23 @@ type RunOptions struct {
 	// (help.txt --inline-captures :72-77).
 	InlineCaptures bool
 
+	// OnStart, when non-nil, is called synchronously once immediately after
+	// Preflight succeeds (even when seq.Ops is empty) and before any op
+	// runs. It is never called when Preflight aborts.
+	OnStart func()
+
 	// OnResult, when non-nil, is called synchronously right after each
 	// line's Result is computed, before the inter-line delay - the bridge
-	// (internal/bridge, 260908-feat-remote-ssh Phase 0) uses this to stream
-	// JSONL per line instead of waiting for the whole Summary. nil is a
-	// no-op, so every existing caller (the local-run path, every other
-	// test) is unaffected.
+	// (internal/bridge, 260908-feat-remote-ssh Phase 0) and direct local
+	// streaming paths use this to stream results per line instead of waiting
+	// for the whole Summary. nil is a no-op.
 	//
 	// INVARIANT: every value appended to Summary.Results MUST also be
-	// passed to OnResult (when non-nil) exactly once - the streaming
-	// consumer (the bridge) relies solely on OnResult and never iterates
-	// Summary.Results, so a Results append without a matching OnResult call
-	// (a skip branch, the cap-on-error extra, the end-of-run auto-release
-	// warns) is silently dropped over the wire while still printing locally.
-	// New Results appends below must keep this pairing.
+	// passed to OnResult (when non-nil) exactly once - streaming consumers
+	// rely solely on OnResult and never iterate Summary.Results, so a
+	// Results append without a matching OnResult call (a skip branch, the
+	// cap-on-error extra, the end-of-run auto-release warns) would be
+	// silently dropped. New Results appends below must keep this pairing.
 	OnResult func(output.Result)
 }
 
@@ -97,6 +100,20 @@ var kindCmd = map[ir.Kind]string{
 	ir.KindQueryDisp: "qdisp", ir.KindQueryMouse: "qmouse",
 }
 
+func ctxErrCode(err error) output.ErrorCode {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return output.ETimeout
+	}
+	return output.ECanceled
+}
+
+func ctxErrMsg(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "run timed out"
+	}
+	return "run canceled"
+}
+
 // Run executes the sequence. On a failed line, fail-fast marks the rest skip
 // and releases held keys; -k continues, releasing the failed line's own
 // transient keys immediately (the per-op helpers do this via defer). The
@@ -109,8 +126,17 @@ func Run(ctx context.Context, be backend.Backend, seq *ir.Sequence, opt RunOptio
 		if errors.As(err, &pfErr) {
 			code = pfErr.Code
 			msg = pfErr.Msg
+		} else if errors.Is(err, context.Canceled) {
+			code = output.ECanceled
+			msg = ctxErrMsg(err)
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			code = output.ETimeout
+			msg = ctxErrMsg(err)
 		}
 		return Summary{Aborted: true, AbortCode: code, AbortMsg: msg, Exit: output.AbortExit(code)}
+	}
+	if opt.OnStart != nil {
+		opt.OnStart()
 	}
 
 	st := &engineState{
@@ -123,20 +149,35 @@ func Run(ctx context.Context, be backend.Backend, seq *ir.Sequence, opt RunOptio
 	}
 	var sum Summary
 	failed := false
+	stopReported := false
 	runStart := time.Now()
 
 	for i := range seq.Ops {
 		op := &seq.Ops[i]
-		// A cancelled ctx means the caller is gone (the bridge's
-		// disconnect-detection path, internal/bridge): stop unconditionally,
-		// independent of -k/KeepGoing - once the caller is gone, "keep
-		// going" is moot. releaseAll below still runs unconditionally, so
-		// held keys/buttons are released the same as any other fail-fast
-		// stop.
-		if ctx.Err() != nil {
-			r := output.Result{Line: op.Line, Status: "skip", Cmd: kindCmd[op.Kind]}
+		// A canceled or timed-out run ctx stops execution unconditionally,
+		// independent of -k/KeepGoing. The first unexecuted op carries the
+		// E_TIMEOUT / E_CANCELED error if no earlier op already reported it;
+		// all subsequent ops are marked skip. releaseAll below always runs
+		// under a fresh cleanup context.
+		if err := ctx.Err(); err != nil {
+			var r output.Result
+			if !stopReported {
+				r = output.Result{
+					Line:    op.Line,
+					Status:  "err",
+					Cmd:     kindCmd[op.Kind],
+					Src:     op.Src,
+					ErrCode: ctxErrCode(err),
+					ErrMsg:  ctxErrMsg(err),
+				}
+				sum.Err++
+				failed = true
+				stopReported = true
+			} else {
+				r = output.Result{Line: op.Line, Status: "skip", Cmd: kindCmd[op.Kind]}
+				sum.Skip++
+			}
 			sum.Results = append(sum.Results, r)
-			sum.Skip++
 			if opt.OnResult != nil {
 				opt.OnResult(r)
 			}
@@ -154,6 +195,32 @@ func Run(ctx context.Context, be backend.Backend, seq *ir.Sequence, opt RunOptio
 		opStart := time.Now()
 		r := st.execute(ctx, op)
 		r.TMS = time.Since(opStart).Milliseconds()
+		ctxStopped := false
+		if err := ctx.Err(); err != nil && r.Status == "err" {
+			r.ErrCode = ctxErrCode(err)
+			r.ErrMsg = ctxErrMsg(err)
+			stopReported = true
+			ctxStopped = true
+		}
+
+		// When the final op has a post-op delay, sleep before emitting its
+		// result so a timeout or cancellation during that final delay turns
+		// the line into E_TIMEOUT / E_CANCELED without double-emitting a
+		// line or returning a false exit 0. Non-final ops stream immediately
+		// before their inter-line delay; if the delay is interrupted, the
+		// next loop iteration reports E_TIMEOUT / E_CANCELED on the next op.
+		delay := delayFor(op, st.delayMS)
+		lastOpWithDelay := i == len(seq.Ops)-1 && r.Status != "err" && delay > 0
+		if lastOpWithDelay {
+			if err := sleepCtx(ctx, delay); err != nil {
+				r.Status = "err"
+				r.ErrCode = ctxErrCode(err)
+				r.ErrMsg = ctxErrMsg(err)
+				stopReported = true
+				ctxStopped = true
+			}
+		}
+
 		sum.Results = append(sum.Results, r)
 		if opt.OnResult != nil {
 			opt.OnResult(r)
@@ -163,10 +230,9 @@ func Run(ctx context.Context, be backend.Backend, seq *ir.Sequence, opt RunOptio
 			sum.Err++
 			failed = true
 			// --cap-on-error: after a failed line, take one extra capture
-			// (help.txt --cap-on-error :58-59, EXECUTION :513). Its own
-			// result is counted like any other line so the done totals match
-			// the printed lines.
-			if opt.CapOnError {
+			// (help.txt --cap-on-error :58-59, EXECUTION :513). Skip it when
+			// the run itself has already been timed out or canceled.
+			if opt.CapOnError && !ctxStopped && ctx.Err() == nil {
 				cr := st.captureOnError(ctx, op.Line)
 				sum.Results = append(sum.Results, cr)
 				if opt.OnResult != nil {
@@ -183,14 +249,14 @@ func Run(ctx context.Context, be backend.Backend, seq *ir.Sequence, opt RunOptio
 		default: // ok / warn
 			sum.OK++
 		}
-		if r.Status != "err" {
-			sleepCtx(ctx, delayFor(op, st.delayMS))
+		if r.Status != "err" && !lastOpWithDelay && delay > 0 && ctx.Err() == nil {
+			_ = sleepCtx(ctx, delay)
 		}
 	}
 
-	// End of run: release still-held keys/buttons in reverse order
-	// (help.txt:498-500, :515-516).
-	n, rels := st.held.releaseAll(ctx, be)
+	// End of run: release still-held keys/buttons in reverse order under a
+	// fresh bounded cleanup context (help.txt:498-500, :515-516).
+	n, rels := st.held.releaseAll(be)
 	sum.HeldReleased = n
 	for _, ar := range rels {
 		r := output.Result{
@@ -243,7 +309,7 @@ func (st *engineState) execute(ctx context.Context, op *ir.Op) output.Result {
 				// The failed line's own keys are released immediately so
 				// held state stays consistent (help.txt:531-532), rather
 				// than lingering in held until end-of-run releaseAll.
-				st.rollbackKeys(ctx, pressed)
+				st.rollbackKeys(pressed)
 				return fail(output.EInput, err.Error())
 			}
 			st.held.pressKey(ch[0], op.Line, op.Src)
@@ -305,7 +371,9 @@ func (st *engineState) execute(ctx context.Context, op *ir.Op) output.Result {
 		if err := st.be.ClipboardSet(ctx, op.Text); err != nil {
 			return fail(output.EClipboard, err.Error())
 		}
-		sleepCtx(ctx, time.Duration(op.IntervalMS)*time.Millisecond)
+		if err := sleepCtx(ctx, time.Duration(op.IntervalMS)*time.Millisecond); err != nil {
+			return fail(ctxErrCode(err), ctxErrMsg(err))
+		}
 		if err := st.pressPrimaryV(ctx); err != nil {
 			return fail(output.EInput, err.Error())
 		}
@@ -353,7 +421,9 @@ func (st *engineState) execute(ctx context.Context, op *ir.Op) output.Result {
 	case ir.KindCapture:
 		return st.doCapture(ctx, op, res, fail)
 	case ir.KindSleep:
-		sleepCtx(ctx, time.Duration(op.SleepMS)*time.Millisecond)
+		if err := sleepCtx(ctx, time.Duration(op.SleepMS)*time.Millisecond); err != nil {
+			return fail(ctxErrCode(err), ctxErrMsg(err))
+		}
 	case ir.KindSet:
 		if op.SetDelay != nil {
 			st.delayMS = *op.SetDelay
@@ -433,7 +503,18 @@ func (st *engineState) doExec(ctx context.Context, op *ir.Op, res output.Result,
 	r, err := st.be.Exec(ctx, req)
 	ms := time.Since(start).Milliseconds()
 	if err != nil {
-		// Spawn failure / unexpected Wait error only - a timeout or a
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if r.Stdout != "" || r.Stderr != "" {
+				res.Detail = formatExecDetail(r, ms)
+				res.Extra = formatExecOutputLines(r)
+				res.JSON = execJSON(r)
+			}
+			res.Status = "err"
+			res.ErrCode = ctxErrCode(ctxErr)
+			res.ErrMsg = ctxErrMsg(ctxErr)
+			return res
+		}
+		// Spawn failure / unexpected Wait error only - a per-op timeout or a
 		// non-zero exit are both reported through r with a nil err (darwin
 		// exec.go's contract), so this path never sees them.
 		return fail(output.EExec, err.Error())
@@ -441,13 +522,22 @@ func (st *engineState) doExec(ctx context.Context, op *ir.Op, res output.Result,
 	res.Detail = formatExecDetail(r, ms)
 	res.Extra = formatExecOutputLines(r)
 	res.JSON = execJSON(r)
-	// timeout expiry is E_TIMEOUT and noerr never softens it (help.txt:390,
-	// :536); it is checked before the exit-code softening below. The two
-	// err branches below set res.Status/ErrCode/ErrMsg directly instead of
-	// calling fail(...): fail closes over execute()'s own res variable, not
-	// this by-value res copy, so routing through it here would silently
-	// drop the Detail/Extra/JSON just attached above (help.txt: "Output
-	// lines also follow err results (non-zero exit, timeout)").
+	// Whole-run deadline/cancellation takes precedence over per-op status
+	// and is never softened by noerr or -k.
+	if ctxErr := ctx.Err(); ctxErr != nil && (r.TimedOut || r.Exit != 0) {
+		res.Status = "err"
+		res.ErrCode = ctxErrCode(ctxErr)
+		res.ErrMsg = ctxErrMsg(ctxErr)
+		return res
+	}
+	// Per-op timeout expiry is E_TIMEOUT and noerr never softens it
+	// (help.txt:390, :536); it is checked before the exit-code softening
+	// below. The two err branches below set res.Status/ErrCode/ErrMsg
+	// directly instead of calling fail(...): fail closes over execute()'s
+	// own res variable, not this by-value res copy, so routing through it
+	// here would silently drop the Detail/Extra/JSON just attached above
+	// (help.txt: "Output lines also follow err results (non-zero exit,
+	// timeout)").
 	if r.TimedOut {
 		res.Status = "err"
 		res.ErrCode = output.ETimeout
@@ -493,12 +583,17 @@ func (st *engineState) doOpen(ctx context.Context, op *ir.Op, res output.Result,
 }
 
 // rollbackKeys releases keys a single kd line already pressed before it
-// failed partway, in reverse order, and drops them from held state. It
-// implements the -k "keys taken by the failed line are released
-// immediately" clause (help.txt:531-532).
-func (st *engineState) rollbackKeys(ctx context.Context, keys []string) {
+// failed partway, in reverse order, under a fresh bounded cleanup context,
+// and drops them from held state. It implements the -k "keys taken by the
+// failed line are released immediately" clause (help.txt:531-532).
+func (st *engineState) rollbackKeys(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	cctx, cancel := cleanupCtx()
+	defer cancel()
 	for i := len(keys) - 1; i >= 0; i-- {
-		_ = st.be.KeyUp(ctx, keys[i])
+		_ = st.be.KeyUp(cctx, keys[i])
 		st.held.releaseKey(keys[i])
 	}
 }
@@ -508,9 +603,13 @@ func (st *engineState) pressPrimaryV(ctx context.Context) error {
 		return err
 	}
 	if err := st.be.KeyDown(ctx, "v"); err != nil {
-		_ = st.be.KeyUp(ctx, "primary")
+		cctx, cancel := cleanupCtx()
+		_ = st.be.KeyUp(cctx, "primary")
+		cancel()
 		return err
 	}
-	_ = st.be.KeyUp(ctx, "v")
-	return st.be.KeyUp(ctx, "primary")
+	cctx, cancel := cleanupCtx()
+	defer cancel()
+	_ = st.be.KeyUp(cctx, "v")
+	return st.be.KeyUp(cctx, "primary")
 }

@@ -57,7 +57,7 @@ func TestErrorCodesDriftAgainstCodes(t *testing.T) {
 		string(ESyntax), string(EValidate), string(EConnect), string(EPermission),
 		string(ESession), string(EBounds), string(ENoWindow), string(EInput),
 		string(ECapture), string(EClipboard), string(EExec), string(ETimeout),
-		string(EUnknown),
+		string(ECanceled), string(EUnknown),
 	}
 	sort.Strings(codeCodes)
 

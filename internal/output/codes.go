@@ -24,6 +24,7 @@ const (
 	EClipboard  ErrorCode = "E_CLIPBOARD"
 	EExec       ErrorCode = "E_EXEC"
 	ETimeout    ErrorCode = "E_TIMEOUT"
+	ECanceled   ErrorCode = "E_CANCELED"
 	EUnknown    ErrorCode = "E_UNKNOWN"
 )
 

@@ -8,6 +8,8 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"syscall"
+	"time"
 
 	"github.com/kang-sw/gotto-hando/internal/backend"
 )
@@ -61,13 +63,16 @@ func buildExecArgv(req backend.ExecReq) []string {
 }
 
 // Exec runs one exec line via os/exec (help.txt exec :370-398). It reserves
-// a non-nil error for spawn failure or an unexpected Wait error only: a
-// timeout kill and a non-zero exit are both reported through ExecResult
-// with a NIL error, because internal/engine/run.go's doExec checks err !=
-// nil before inspecting r.TimedOut/r.Exit - a non-nil error here would
-// misclassify a timeout as E_EXEC instead of E_TIMEOUT, and would prevent
-// noerr from softening a non-zero exit.
+// a non-nil error for spawn failure, unexpected Wait error, or parent ctx
+// cancellation/deadline: a per-op timeout kill (req.Timeout while parent ctx
+// is still live) and a non-zero exit are reported through ExecResult with a
+// NIL error so internal/engine/run.go's doExec can distinguish per-op timeout
+// (which -k continues past) from whole-run timeout/cancel (which stops even
+// under -k).
 func (b *Backend) Exec(ctx context.Context, req backend.ExecReq) (backend.ExecResult, error) {
+	if err := ctx.Err(); err != nil {
+		return backend.ExecResult{}, err
+	}
 	argv := buildExecArgv(req)
 	runCtx := ctx
 	if req.Timeout > 0 {
@@ -77,6 +82,16 @@ func (b *Backend) Exec(ctx context.Context, req backend.ExecReq) (backend.ExecRe
 	}
 
 	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
+	// Place the child in its own process group so timeout/cancel kills the
+	// entire process tree (including shell grandchildren holding pipes open).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 	// cmd.Stdin left nil: Go already reads from the null device for a nil
 	// Stdin, matching help.txt exec's "stdin is closed".
 	cmd.Stdin = nil
@@ -92,6 +107,14 @@ func (b *Backend) Exec(ctx context.Context, req backend.ExecReq) (backend.ExecRe
 	}
 	waitErr := cmd.Wait()
 	truncated := stdout.truncated || stderr.truncated
+
+	if waitErr != nil && ctx.Err() != nil {
+		return backend.ExecResult{
+			Stdout:    stdout.buf.String(),
+			Stderr:    stderr.buf.String(),
+			Truncated: truncated,
+		}, ctx.Err()
+	}
 
 	if runCtx.Err() == context.DeadlineExceeded {
 		return backend.ExecResult{

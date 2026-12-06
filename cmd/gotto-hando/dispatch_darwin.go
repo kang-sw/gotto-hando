@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/kang-sw/gotto-hando/internal/backend"
@@ -19,7 +20,6 @@ import (
 	"github.com/kang-sw/gotto-hando/internal/ir"
 	"github.com/kang-sw/gotto-hando/internal/output"
 	"github.com/kang-sw/gotto-hando/internal/remote"
-	"github.com/kang-sw/gotto-hando/internal/syntax"
 )
 
 // newLocalBackend constructs the real darwin backend (dispatch.go's
@@ -116,12 +116,11 @@ func runBridge(opts parsedOptions, stdout, stderr io.Writer, abort func(output.E
 	}
 	sess := &bridge.Session{Backend: be, Log: logLine, RequestPerms: darwin.RequestPerms}
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt)
-	defer signal.Stop(sig)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	go func() {
-		<-sig
-		listener.Close()
+		<-ctx.Done()
+		_ = listener.Close()
 	}()
 
 	writeBridgeBanner(stderr)
@@ -129,14 +128,18 @@ func runBridge(opts parsedOptions, stdout, stderr io.Writer, abort func(output.E
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
-			if errors.Is(err, darwin.ErrListenerClosed) {
+			if errors.Is(err, darwin.ErrListenerClosed) || ctx.Err() != nil {
 				logLine("bridge stopped (interrupted)")
 				return output.ExitOK
 			}
 			logLine("accept error: " + err.Error())
 			continue
 		}
-		sess.Handle(context.Background(), conn)
+		sess.Handle(ctx, conn)
+		if ctx.Err() != nil {
+			logLine("bridge stopped (interrupted)")
+			return output.ExitOK
+		}
 	}
 }
 
@@ -198,21 +201,25 @@ var dialBridge = darwin.DialBridge
 // (plain/--jsonl) the caller asked for. Mirrors dispatch_windows.go's
 // forwardToBridge exactly, modulo the transport (no username/pipe-name
 // resolution needed here).
-func forwardToBridge(opts parsedOptions, seq *ir.Sequence, stdout, stderr io.Writer, abort func(output.ErrorCode, string) int) int {
+func forwardToBridge(ctx context.Context, opts parsedOptions, seq *ir.Sequence, stdout, stderr io.Writer, abort func(output.ErrorCode, string) int) int {
 	conn, err := dialBridge()
 	if err != nil {
 		return abort(output.ESession, "start `gotto-hando --bridge` in the logged-on GUI session")
 	}
 	defer conn.Close()
 
-	deadlineMS := 0
-	if opts.Timeout != "" {
-		if ms, ok := syntax.ParseDurationMS(opts.Timeout); ok {
-			deadlineMS = ms
+	doneWatch := make(chan struct{})
+	defer close(doneWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-doneWatch:
 		}
-	}
+	}()
+
 	req, err := bridge.EncodeRequest(seq, bridge.RunEnvelope{
-		DeadlineMS: deadlineMS,
+		DeadlineMS: resolvedTimeoutMS(opts),
 		KeepGoing:  opts.KeepGoing,
 		Quiet:      opts.Quiet,
 		CapOnError: opts.CapOnError,
