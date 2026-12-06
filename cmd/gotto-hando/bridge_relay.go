@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"time"
 
+	"github.com/kang-sw/gotto-hando/internal/bridge"
 	"github.com/kang-sw/gotto-hando/internal/engine"
 	"github.com/kang-sw/gotto-hando/internal/output"
 )
@@ -159,4 +162,42 @@ func okMissing(ok bool) string {
 		return "ok"
 	}
 	return "missing"
+}
+
+// bridgeCancelGrace bounds how long forwardToBridge waits for the bridge to
+// deliver E_CANCELED + done after sending a cancel frame (protects against an
+// older v0.2.0 bridge that ignores cancel frames or a wedged peer).
+const bridgeCancelGrace = 5 * time.Second
+
+// startBridgeCancelWatcher monitors ctx after the bridge request has been sent.
+// On cancellation, it sends a cancel frame so the bridge stops the in-flight
+// run, runs bounded releaseAll, and streams E_CANCELED + done (exit 1) instead
+// of forcing exit 5. If writing fails or the bridge does not finish within
+// bridgeCancelGrace, it closes conn as a fallback. Callers must defer the
+// returned stop function.
+func startBridgeCancelWatcher(ctx context.Context, conn io.ReadWriteCloser) func() {
+	doneWatch := make(chan struct{})
+	watchExited := make(chan struct{})
+	go func() {
+		defer close(watchExited)
+		select {
+		case <-ctx.Done():
+			timer := time.AfterFunc(bridgeCancelGrace, func() {
+				_ = conn.Close()
+			})
+			if _, err := conn.Write(append(bridge.EncodeCancel(), '\n')); err != nil {
+				timer.Stop()
+				_ = conn.Close()
+				return
+			}
+			<-doneWatch
+			timer.Stop()
+		case <-doneWatch:
+		}
+	}()
+	return func() {
+		close(doneWatch)
+		_ = conn.Close()
+		<-watchExited
+	}
 }

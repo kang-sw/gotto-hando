@@ -73,18 +73,18 @@ type parsedOptions struct {
 	File    string
 	HasFile bool
 
-	Delay      string
-	Out        string
-	JSONL      bool
-	Check      bool
-	IR         bool
+	Delay            string
+	Out              string
+	JSONL            bool
+	Check            bool
+	IR               bool
 	CapOnError       bool
 	Timeout          string
 	TimeoutMS        int
 	CancelOnStdinEOF bool
 	Ping             bool
-	Quiet      bool
-	KeepGoing  bool
+	Quiet            bool
+	KeepGoing        bool
 
 	RemoteBin    string
 	HasRemoteBin bool

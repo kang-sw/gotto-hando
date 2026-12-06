@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows && !dryrun
 
 package main
 
@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/kang-sw/gotto-hando/internal/backend/dryrun"
 	"github.com/kang-sw/gotto-hando/internal/bridge"
@@ -256,5 +258,136 @@ func TestForwardToBridgeDialFailureAborts(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "E_SESSION") {
 		t.Errorf("stderr = %q, want E_SESSION", stderr.String())
+	}
+}
+
+type cancelTriggerWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	needle  string
+	onMatch func()
+	fired   bool
+}
+
+func (w *cancelTriggerWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	shouldFire := !w.fired && strings.Contains(w.buf.String(), w.needle)
+	if shouldFire {
+		w.fired = true
+	}
+	w.mu.Unlock()
+	if shouldFire && w.onMatch != nil {
+		w.onMatch()
+	}
+	return n, err
+}
+
+func (w *cancelTriggerWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+// TestForwardToBridgeCancelDeliversCanceledExit1 verifies R2 on Windows:
+// canceling a bridge-forwarded local run mid-sleep sends a cancel frame to the
+// bridge, receives E_CANCELED + skip + releaseAll warn + normal done, and exits
+// 1 (never exit 5 / state=unknown).
+func TestForwardToBridgeCancelDeliversCanceledExit1(t *testing.T) {
+	for _, jsonl := range []bool{false, true} {
+		mode := "plain"
+		needle := "1 ok kd"
+		if jsonl {
+			mode = "jsonl"
+			needle = `"cmd":"kd"`
+		}
+		t.Run(mode, func(t *testing.T) {
+			be := &dryrun.Backend{}
+			withBridgeSession(t, be)
+
+			opts := parsedOptions{Dest: "local", JSONL: jsonl, Delay: "0"}
+			seq, diags := parseAndValidate(opts, []string{"kd[]shift", "sleep[]10s", "k[]a"})
+			if len(diags) > 0 {
+				t.Fatalf("parseAndValidate diags: %+v", diags)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			stdout := &cancelTriggerWriter{needle: needle, onMatch: cancel}
+			var stderr bytes.Buffer
+
+			start := time.Now()
+			code := forwardToBridge(ctx, opts, seq, stdout, &stderr, testAbort(&stderr))
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("forwardToBridge cancel took %s, want well under 1s", elapsed)
+			}
+			out := stdout.String()
+			if code != output.ExitRuntimeFailure {
+				t.Fatalf("exit = %d, want 1 (stdout=%q stderr=%q)", code, out, stderr.String())
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("stderr = %q, want empty", stderr.String())
+			}
+
+			foundRelease := false
+			for _, c := range be.Calls {
+				if c == "KeyUp shift" {
+					foundRelease = true
+				}
+				if c == "KeyDown a" {
+					t.Fatalf("calls = %v, line 3 (k[]a) must not run after cancel", be.Calls)
+				}
+			}
+			if !foundRelease {
+				t.Fatalf("calls = %v, want KeyUp shift from releaseAll", be.Calls)
+			}
+
+			if !jsonl {
+				for _, want := range []string{
+					"1 ok kd",
+					"2 err sleep[]10s: run canceled (E_CANCELED)",
+					"3 skip k",
+					"1 warn kd",
+					"done ok=1 err=1 skip=1",
+					"held_released=1",
+				} {
+					if !strings.Contains(out, want) {
+						t.Errorf("plain stdout missing %q:\n%s", want, out)
+					}
+				}
+				if strings.Contains(out, "state=unknown") {
+					t.Errorf("plain stdout must not contain state=unknown:\n%s", out)
+				}
+				return
+			}
+
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			if len(lines) != 6 {
+				t.Fatalf("jsonl lines = %d, want 6 (start, ok, err, skip, warn, done):\n%s", len(lines), out)
+			}
+			var errObj, warnObj, doneObj map[string]any
+			if err := json.Unmarshal([]byte(lines[2]), &errObj); err != nil {
+				t.Fatalf("decode err line: %v", err)
+			}
+			if errObj["status"] != "err" || errObj["code"] != "E_CANCELED" {
+				t.Errorf("errObj = %+v, want status=err code=E_CANCELED", errObj)
+			}
+			if err := json.Unmarshal([]byte(lines[4]), &warnObj); err != nil {
+				t.Fatalf("decode warn line: %v", err)
+			}
+			if warnObj["status"] != "warn" || warnObj["cmd"] != "kd" {
+				t.Errorf("warnObj = %+v, want status=warn cmd=kd", warnObj)
+			}
+			if err := json.Unmarshal([]byte(lines[5]), &doneObj); err != nil {
+				t.Fatalf("decode done line: %v", err)
+			}
+			if doneObj["event"] != "done" || doneObj["ok"] != float64(1) || doneObj["err"] != float64(1) || doneObj["skip"] != float64(1) || doneObj["held_released"] != float64(1) {
+				t.Errorf("doneObj = %+v, want ok=1 err=1 skip=1 held_released=1", doneObj)
+			}
+			if _, hasState := doneObj["state"]; hasState {
+				t.Errorf("doneObj must not have state=unknown: %+v", doneObj)
+			}
+		})
 	}
 }

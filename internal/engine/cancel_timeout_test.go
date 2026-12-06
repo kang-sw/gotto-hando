@@ -14,20 +14,39 @@ import (
 	"github.com/kang-sw/gotto-hando/internal/output"
 )
 
+type recordedCtx struct {
+	err         error
+	hasDeadline bool
+	remaining   time.Duration
+}
+
+func recordCtx(ctx context.Context) recordedCtx {
+	rec := recordedCtx{err: ctx.Err()}
+	if dl, ok := ctx.Deadline(); ok {
+		rec.hasDeadline = true
+		rec.remaining = time.Until(dl)
+	}
+	return rec
+}
+
 // ctxCheckBackend wraps dryrun.Backend to inspect the ctx passed into KeyUp,
 // ButtonUp, Exec, Windows, Capture, and Preflight.
 type ctxCheckBackend struct {
 	*dryrun.Backend
-	mu               sync.Mutex
-	keyUpCtxErrs     []error
-	buttonUpCtxErrs  []error
-	execFn           func(ctx context.Context, req backend.ExecReq) (backend.ExecResult, error)
-	preflightErr     error
-	onKeyDown        func(key string)
-	onCapture        func(ctx context.Context, req backend.CaptureReq) (backend.Image, error)
+	mu           sync.Mutex
+	keyUpCtxs    []recordedCtx
+	buttonUpCtxs []recordedCtx
+	execFn       func(ctx context.Context, req backend.ExecReq) (backend.ExecResult, error)
+	preflightErr error
+	preflightFn  func(ctx context.Context, seq *ir.Sequence) error
+	onKeyDown    func(key string)
+	onCapture    func(ctx context.Context, req backend.CaptureReq) (backend.Image, error)
 }
 
 func (b *ctxCheckBackend) Preflight(ctx context.Context, seq *ir.Sequence) error {
+	if b.preflightFn != nil {
+		return b.preflightFn(ctx, seq)
+	}
 	if b.preflightErr != nil {
 		return b.preflightErr
 	}
@@ -44,14 +63,14 @@ func (b *ctxCheckBackend) KeyDown(ctx context.Context, key string) error {
 
 func (b *ctxCheckBackend) KeyUp(ctx context.Context, key string) error {
 	b.mu.Lock()
-	b.keyUpCtxErrs = append(b.keyUpCtxErrs, ctx.Err())
+	b.keyUpCtxs = append(b.keyUpCtxs, recordCtx(ctx))
 	b.mu.Unlock()
 	return b.Backend.KeyUp(ctx, key)
 }
 
 func (b *ctxCheckBackend) ButtonUp(ctx context.Context, bt backend.Button) error {
 	b.mu.Lock()
-	b.buttonUpCtxErrs = append(b.buttonUpCtxErrs, ctx.Err())
+	b.buttonUpCtxs = append(b.buttonUpCtxs, recordCtx(ctx))
 	b.mu.Unlock()
 	return b.Backend.ButtonUp(ctx, bt)
 }
@@ -70,14 +89,20 @@ func (b *ctxCheckBackend) Capture(ctx context.Context, req backend.CaptureReq) (
 	return b.Backend.Capture(ctx, req)
 }
 
-func assertCleanupCtxsLive(t *testing.T, errs []error, wantAtLeast int, label string) {
+func assertCleanupCtxsLive(t *testing.T, ctxs []recordedCtx, wantAtLeast int, label string) {
 	t.Helper()
-	if len(errs) < wantAtLeast {
-		t.Fatalf("%s count = %d, want at least %d", label, len(errs), wantAtLeast)
+	if len(ctxs) < wantAtLeast {
+		t.Fatalf("%s count = %d, want at least %d", label, len(ctxs), wantAtLeast)
 	}
-	for i, err := range errs {
-		if err != nil {
-			t.Fatalf("%s[%d] received canceled/expired ctx: %v (cleanup must use a fresh context)", label, i, err)
+	for i, c := range ctxs {
+		if c.err != nil {
+			t.Fatalf("%s[%d] received canceled/expired ctx: %v (cleanup must use a fresh context)", label, i, c.err)
+		}
+		if !c.hasDeadline {
+			t.Fatalf("%s[%d] cleanup ctx has no deadline (must be bounded, not context.Background())", label, i)
+		}
+		if c.remaining <= 0 || c.remaining > 10*time.Second {
+			t.Fatalf("%s[%d] cleanup ctx deadline remaining = %s, want in (0, 10s]", label, i, c.remaining)
 		}
 	}
 }
@@ -105,7 +130,7 @@ func TestWholeRunTimeoutDuringSleepReleasesHeldKeysWithFreshCtx(t *testing.T) {
 	if sum.Exit != output.ExitRuntimeFailure {
 		t.Fatalf("exit = %d, want 1", sum.Exit)
 	}
-	assertCleanupCtxsLive(t, be.keyUpCtxErrs, 1, "KeyUp")
+	assertCleanupCtxsLive(t, be.keyUpCtxs, 1, "KeyUp")
 }
 
 func TestWholeRunTimeoutBetweenOps(t *testing.T) {
@@ -134,7 +159,7 @@ func TestWholeRunTimeoutBetweenOps(t *testing.T) {
 	if sum.Exit != output.ExitRuntimeFailure {
 		t.Fatalf("exit = %d, want 1", sum.Exit)
 	}
-	assertCleanupCtxsLive(t, be.keyUpCtxErrs, 1, "KeyUp")
+	assertCleanupCtxsLive(t, be.keyUpCtxs, 1, "KeyUp")
 }
 
 func TestWholeRunTimeoutDuringWinWaitReportsTimeoutNotNoWindow(t *testing.T) {
@@ -158,7 +183,7 @@ func TestWholeRunTimeoutDuringWinWaitReportsTimeoutNotNoWindow(t *testing.T) {
 	if sum.Exit != output.ExitRuntimeFailure {
 		t.Fatalf("exit = %d, want 1", sum.Exit)
 	}
-	assertCleanupCtxsLive(t, be.keyUpCtxErrs, 1, "KeyUp")
+	assertCleanupCtxsLive(t, be.keyUpCtxs, 1, "KeyUp")
 }
 
 func TestWholeRunTimeoutDuringCapBurst(t *testing.T) {
@@ -182,7 +207,7 @@ func TestWholeRunTimeoutDuringCapBurst(t *testing.T) {
 	if sum.Exit != output.ExitRuntimeFailure {
 		t.Fatalf("exit = %d, want 1", sum.Exit)
 	}
-	assertCleanupCtxsLive(t, be.keyUpCtxErrs, 1, "KeyUp")
+	assertCleanupCtxsLive(t, be.keyUpCtxs, 1, "KeyUp")
 }
 
 func TestWholeRunTimeoutDuringExecStopsEvenWithKeepGoing(t *testing.T) {
@@ -211,7 +236,7 @@ func TestWholeRunTimeoutDuringExecStopsEvenWithKeepGoing(t *testing.T) {
 	if sum.Exit != output.ExitRuntimeFailure {
 		t.Fatalf("exit = %d, want 1", sum.Exit)
 	}
-	assertCleanupCtxsLive(t, be.keyUpCtxErrs, 1, "KeyUp")
+	assertCleanupCtxsLive(t, be.keyUpCtxs, 1, "KeyUp")
 }
 
 func TestPerOpExecTimeoutContinuesWithKeepGoing(t *testing.T) {
@@ -258,8 +283,8 @@ func TestWholeRunCancelDuringSleepAndHeldButtonUsesFreshCleanupCtx(t *testing.T)
 	if sum.HeldReleased != 2 || sum.Exit != output.ExitRuntimeFailure {
 		t.Fatalf("held=%d exit=%d, want 2/1", sum.HeldReleased, sum.Exit)
 	}
-	assertCleanupCtxsLive(t, be.keyUpCtxErrs, 1, "KeyUp")
-	assertCleanupCtxsLive(t, be.buttonUpCtxErrs, 1, "ButtonUp")
+	assertCleanupCtxsLive(t, be.keyUpCtxs, 1, "KeyUp")
+	assertCleanupCtxsLive(t, be.buttonUpCtxs, 1, "ButtonUp")
 }
 
 func TestWholeRunCancelOnFinalOpDelayReportsErrorWithoutDoubleEmit(t *testing.T) {
@@ -364,6 +389,122 @@ func TestOnStartCalledOnceAfterPreflightIncludingEmptySequence(t *testing.T) {
 		if sum.Exit != output.ExitRuntimeFailure {
 			t.Fatalf("exit = %d, want 1", sum.Exit)
 		}
-		assertCleanupCtxsLive(t, be.keyUpCtxErrs, 1, "KeyUp")
+		assertCleanupCtxsLive(t, be.keyUpCtxs, 1, "KeyUp")
+	})
+
+	t.Run("preflight returning nil with canceled ctx aborts without OnStart", func(t *testing.T) {
+		seq := parse(t, "k[]a")
+		ctx, cancel := context.WithCancel(context.Background())
+		be := &ctxCheckBackend{
+			Backend: &dryrun.Backend{},
+			preflightFn: func(ctx context.Context, seq *ir.Sequence) error {
+				cancel()
+				return nil
+			},
+		}
+		starts := 0
+		sum := engine.Run(ctx, be, seq, engine.RunOptions{
+			OnStart: func() { starts++ },
+		})
+		if starts != 0 {
+			t.Fatalf("OnStart calls = %d, want 0", starts)
+		}
+		if !sum.Aborted || sum.AbortCode != output.ECanceled || sum.Exit != output.ExitPreflight {
+			t.Fatalf("sum = %+v, want aborted E_CANCELED exit 4", sum)
+		}
+	})
+
+	t.Run("preflight returning nil with expired deadline aborts without OnStart", func(t *testing.T) {
+		seq := parse(t, "k[]a")
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		be := &ctxCheckBackend{
+			Backend: &dryrun.Backend{},
+			preflightFn: func(ctx context.Context, seq *ir.Sequence) error {
+				time.Sleep(50 * time.Millisecond)
+				return nil
+			},
+		}
+		starts := 0
+		sum := engine.Run(ctx, be, seq, engine.RunOptions{
+			OnStart: func() { starts++ },
+		})
+		if starts != 0 {
+			t.Fatalf("OnStart calls = %d, want 0", starts)
+		}
+		if !sum.Aborted || sum.AbortCode != output.ETimeout || sum.Exit != output.ExitPreflight {
+			t.Fatalf("sum = %+v, want aborted E_TIMEOUT exit 4", sum)
+		}
+	})
+}
+
+func TestFinalNoDelayOpIgnoringCtxRewritesToCancelOrTimeout(t *testing.T) {
+	t.Run("cancel", func(t *testing.T) {
+		seq := parse(t, "kd[]shift", "cap")
+		ctx, cancel := context.WithCancel(context.Background())
+		captureCalls := 0
+		be := &ctxCheckBackend{
+			Backend: &dryrun.Backend{},
+			onCapture: func(ctx context.Context, req backend.CaptureReq) (backend.Image, error) {
+				captureCalls++
+				// Backend ignores ctx, triggers cancel mid-op, and returns ok.
+				cancel()
+				return synthCapture(), nil
+			},
+		}
+
+		sum := engine.Run(ctx, be, seq, engine.RunOptions{
+			CapOnError: true,
+			OutDir:     t.TempDir(),
+		})
+		if got := statuses(sum); len(got) != 3 || got[0] != "ok" || got[1] != "err" || got[2] != "warn" {
+			t.Fatalf("statuses = %v, want [ok err warn]", got)
+		}
+		if sum.Results[1].ErrCode != output.ECanceled {
+			t.Fatalf("Results[1].ErrCode = %s, want %s", sum.Results[1].ErrCode, output.ECanceled)
+		}
+		if sum.OK != 1 || sum.Err != 1 || sum.Skip != 0 || sum.HeldReleased != 1 || sum.Exit != output.ExitRuntimeFailure {
+			t.Fatalf("counts ok=%d err=%d skip=%d held=%d exit=%d, want 1/1/0/1/1",
+				sum.OK, sum.Err, sum.Skip, sum.HeldReleased, sum.Exit)
+		}
+		if captureCalls != 1 {
+			t.Fatalf("captureCalls = %d, want 1 (--cap-on-error must be skipped on cancel)", captureCalls)
+		}
+		assertCleanupCtxsLive(t, be.keyUpCtxs, 1, "KeyUp")
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		seq := parse(t, "kd[]shift", "cap")
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		captureCalls := 0
+		be := &ctxCheckBackend{
+			Backend: &dryrun.Backend{},
+			onCapture: func(ctx context.Context, req backend.CaptureReq) (backend.Image, error) {
+				captureCalls++
+				// Backend ignores ctx, runs past deadline, and returns ok.
+				time.Sleep(60 * time.Millisecond)
+				return synthCapture(), nil
+			},
+		}
+
+		sum := engine.Run(ctx, be, seq, engine.RunOptions{
+			CapOnError: true,
+			OutDir:     t.TempDir(),
+		})
+		if got := statuses(sum); len(got) != 3 || got[0] != "ok" || got[1] != "err" || got[2] != "warn" {
+			t.Fatalf("statuses = %v, want [ok err warn]", got)
+		}
+		if sum.Results[1].ErrCode != output.ETimeout {
+			t.Fatalf("Results[1].ErrCode = %s, want %s", sum.Results[1].ErrCode, output.ETimeout)
+		}
+		if sum.OK != 1 || sum.Err != 1 || sum.Skip != 0 || sum.HeldReleased != 1 || sum.Exit != output.ExitRuntimeFailure {
+			t.Fatalf("counts ok=%d err=%d skip=%d held=%d exit=%d, want 1/1/0/1/1",
+				sum.OK, sum.Err, sum.Skip, sum.HeldReleased, sum.Exit)
+		}
+		if captureCalls != 1 {
+			t.Fatalf("captureCalls = %d, want 1 (--cap-on-error must be skipped on timeout)", captureCalls)
+		}
+		assertCleanupCtxsLive(t, be.keyUpCtxs, 1, "KeyUp")
 	})
 }

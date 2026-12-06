@@ -40,6 +40,9 @@ var ErrBridgeAlreadyRunning = errors.New("a gotto-hando bridge for this user is 
 // ErrListenerClosed is returned by Accept after Close.
 var ErrListenerClosed = errors.New("bridge pipe listener closed")
 
+// errPipeReadCanceled is returned by pipeConn.Read after CancelRead.
+var errPipeReadCanceled = errors.New("bridge pipe read canceled")
+
 // PipeName builds the current-user-scoped pipe name (help-remote.txt
 // SESSION BRIDGE :118-121). Exported so cmd/gotto-hando's local forwarder
 // (dispatch_windows.go's forwardToBridge) can build the same name to dial.
@@ -80,12 +83,27 @@ func currentUserSDDL() (string, error) {
 // PipeListener is the bridge's named-pipe server endpoint: one pipe
 // instance (maxInstances=1, per help.txt --bridge "if another bridge of
 // this user is already running"), accepted and reused across connections
-// (Accept/Close below).
+// (Accept/Close below). Handle ownership is coordinated between Accept,
+// Close, and the active pipeConn so shutting down the listener while a
+// Session.Handle is in flight lets Handle finish releaseAll and flush its
+// terminal E_CANCELED/done frames before the handle is closed.
 type PipeListener struct {
 	handle windows.Handle
 
-	mu     sync.Mutex
-	closed bool
+	mu           sync.Mutex
+	closed       bool
+	handleClosed bool
+	inAccept     bool
+	acceptOv     *windows.Overlapped
+	inConn       bool
+}
+
+func (l *PipeListener) closeHandleLocked() error {
+	if l.handleClosed {
+		return nil
+	}
+	l.handleClosed = true
+	return windows.CloseHandle(l.handle)
 }
 
 // ListenBridge creates the current-user-ACL'd named pipe
@@ -122,7 +140,7 @@ func listenBridgeAt(name string) (*PipeListener, error) {
 
 	h, err := windows.CreateNamedPipe(
 		namePtr,
-		windows.PIPE_ACCESS_DUPLEX|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
+		windows.PIPE_ACCESS_DUPLEX|windows.FILE_FLAG_FIRST_PIPE_INSTANCE|windows.FILE_FLAG_OVERLAPPED,
 		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT,
 		1, // maxInstances: one run at a time, one bridge per user.
 		pipeBufSize, pipeBufSize,
@@ -144,17 +162,46 @@ func listenBridgeAt(name string) (*PipeListener, error) {
 // instance reused via DisconnectNamedPipe + ConnectNamedPipe again, the
 // normal idiom - not recreated per connection).
 func (l *PipeListener) Accept() (io.ReadWriteCloser, error) {
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return nil, fmt.Errorf("bridge: CreateEvent: %w", err)
+	}
+	defer windows.CloseHandle(ev)
+
+	ov := &windows.Overlapped{HEvent: ev}
+
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
 		return nil, ErrListenerClosed
 	}
-	handle := l.handle
-	l.mu.Unlock()
+	err = windows.ConnectNamedPipe(l.handle, ov)
+	if errors.Is(err, windows.ERROR_IO_PENDING) {
+		l.inAccept = true
+		l.acceptOv = ov
+		handle := l.handle
+		l.mu.Unlock()
 
-	err := windows.ConnectNamedPipe(handle, nil)
-	if err != nil && !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
+		var transferred uint32
+		err = windows.GetOverlappedResult(handle, ov, &transferred, true)
+
 		l.mu.Lock()
+		l.inAccept = false
+		l.acceptOv = nil
+		if err != nil && !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
+			if l.closed {
+				_ = l.closeHandleLocked()
+				l.mu.Unlock()
+				return nil, ErrListenerClosed
+			}
+			l.mu.Unlock()
+			return nil, fmt.Errorf("bridge: ConnectNamedPipe: %w", err)
+		}
+		l.inConn = true
+		l.mu.Unlock()
+		return &pipeConn{handle: handle, listener: l}, nil
+	}
+	if err != nil && !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
 		closed := l.closed
 		l.mu.Unlock()
 		if closed {
@@ -162,13 +209,17 @@ func (l *PipeListener) Accept() (io.ReadWriteCloser, error) {
 		}
 		return nil, fmt.Errorf("bridge: ConnectNamedPipe: %w", err)
 	}
-	return &pipeConn{handle: handle}, nil
+	l.inConn = true
+	handle := l.handle
+	l.mu.Unlock()
+	return &pipeConn{handle: handle, listener: l}, nil
 }
 
-// Close unblocks a pending Accept (via CancelIoEx, which cancels
-// outstanding synchronous I/O issued against the handle from any thread in
-// this process) and releases the pipe - clean Ctrl-C shutdown
-// (help.txt --bridge "Exit 0 on Ctrl-C").
+// Close marks the listener closed. When idle in Accept it cancels only the
+// pending ConnectNamedPipe overlapped I/O so Accept unwinds cleanly and closes
+// the handle. When an active pipeConn is currently serving Session.Handle, it
+// leaves the handle open so Handle can finish releaseAll and flush its terminal
+// frames; pipeConn.Close then closes the handle after DisconnectNamedPipe.
 func (l *PipeListener) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -176,45 +227,69 @@ func (l *PipeListener) Close() error {
 		return nil
 	}
 	l.closed = true
-	_ = windows.CancelIoEx(l.handle, nil)
-	return windows.CloseHandle(l.handle)
-}
-
-// pipeConn wraps a server-side named-pipe instance. Close flushes buffered
-// output before DisconnectNamedPipe: DisconnectNamedPipe discards unread
-// bytes, including the terminal done frame, while FlushFileBuffers waits for
-// the client to consume them. Disconnect still always follows a failed flush
-// (for example, a disconnected client) so the same listener can Accept again.
-// The handle itself remains alive for the PipeListener's next Accept call.
-type pipeConn struct {
-	handle windows.Handle
-}
-
-func (c *pipeConn) Read(p []byte) (int, error)  { return pipeRead(c.handle, p) }
-func (c *pipeConn) Write(p []byte) (int, error) { return pipeWrite(c.handle, p) }
-func (c *pipeConn) Close() error {
-	flushErr := windows.FlushFileBuffers(c.handle)
-	disconnectErr := windows.DisconnectNamedPipe(c.handle)
-	if flushErr != nil {
-		return flushErr
+	if l.inAccept {
+		if l.acceptOv != nil {
+			_ = windows.CancelIoEx(l.handle, l.acceptOv)
+		}
+		return nil
 	}
-	return disconnectErr
+	if l.inConn {
+		return nil
+	}
+	return l.closeHandleLocked()
 }
 
-// clientPipeConn wraps a client-side dial (DialBridge). Unlike pipeConn,
-// Close destroys the handle outright (CloseHandle) - a client dial has no
-// pipe instance to reuse.
-type clientPipeConn struct {
-	handle windows.Handle
+// pipeConn wraps a server-side overlapped named-pipe instance so concurrent
+// Read (Session.Handle's cancel watcher) and Write (result/done streaming)
+// never serialize or deadlock. Close flushes buffered output before
+// DisconnectNamedPipe so the terminal done frame reaches the client, then
+// releases inConn ownership back to PipeListener (closing the handle if the
+// listener was closed while this connection was active).
+type pipeConn struct {
+	handle   windows.Handle
+	listener *PipeListener
+
+	readMu       sync.Mutex
+	readCanceled bool
+	activeReadOv *windows.Overlapped
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
-func (c *clientPipeConn) Read(p []byte) (int, error)  { return pipeRead(c.handle, p) }
-func (c *clientPipeConn) Write(p []byte) (int, error) { return pipeWrite(c.handle, p) }
-func (c *clientPipeConn) Close() error                { return windows.CloseHandle(c.handle) }
+func (c *pipeConn) Read(p []byte) (int, error) {
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(ev)
 
-func pipeRead(h windows.Handle, p []byte) (int, error) {
+	ov := &windows.Overlapped{HEvent: ev}
 	var n uint32
-	err := windows.ReadFile(h, p, &n, nil)
+
+	c.readMu.Lock()
+	if c.readCanceled {
+		c.readMu.Unlock()
+		return 0, errPipeReadCanceled
+	}
+	err = windows.ReadFile(c.handle, p, &n, ov)
+	pending := errors.Is(err, windows.ERROR_IO_PENDING)
+	if pending {
+		c.activeReadOv = ov
+	}
+	c.readMu.Unlock()
+
+	if pending {
+		err = windows.GetOverlappedResult(c.handle, ov, &n, true)
+		c.readMu.Lock()
+		if c.activeReadOv == ov {
+			c.activeReadOv = nil
+		}
+		c.readMu.Unlock()
+	} else if err == nil && n == 0 && len(p) > 0 {
+		_ = windows.GetOverlappedResult(c.handle, ov, &n, false)
+	}
+
 	if err != nil {
 		if errors.Is(err, windows.ERROR_BROKEN_PIPE) {
 			return int(n), io.EOF
@@ -227,10 +302,184 @@ func pipeRead(h windows.Handle, p []byte) (int, error) {
 	return int(n), nil
 }
 
-func pipeWrite(h windows.Handle, p []byte) (int, error) {
+// CancelRead unblocks any in-flight Read (and makes subsequent Reads fail
+// immediately) via per-OVERLAPPED CancelIoEx without affecting concurrent or
+// subsequent Write/FlushFileBuffers calls on the same pipe handle.
+func (c *pipeConn) CancelRead() {
+	c.readMu.Lock()
+	c.readCanceled = true
+	if c.activeReadOv != nil {
+		_ = windows.CancelIoEx(c.handle, c.activeReadOv)
+	}
+	c.readMu.Unlock()
+}
+
+func (c *pipeConn) Write(p []byte) (int, error) { return pipeWriteOverlapped(c.handle, p) }
+
+func (c *pipeConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.CancelRead()
+		flushErr := windows.FlushFileBuffers(c.handle)
+		disconnectErr := windows.DisconnectNamedPipe(c.handle)
+		if c.listener != nil {
+			c.listener.mu.Lock()
+			c.listener.inConn = false
+			if c.listener.closed {
+				_ = c.listener.closeHandleLocked()
+			}
+			c.listener.mu.Unlock()
+		}
+		if flushErr != nil {
+			c.closeErr = flushErr
+		} else {
+			c.closeErr = disconnectErr
+		}
+	})
+	return c.closeErr
+}
+
+// clientPipeConn wraps a client-side overlapped dial (DialBridge). Concurrent
+// Read (response scanner) and Write (cancel frame) run independently on the
+// overlapped handle; Close cancels pending I/O, waits for active overlapped
+// calls to unwind, and then closes the handle.
+type clientPipeConn struct {
+	handle windows.Handle
+
+	mu        sync.Mutex
+	closed    bool
+	inflight  sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (c *clientPipeConn) Read(p []byte) (int, error) {
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(ev)
+
+	ov := &windows.Overlapped{HEvent: ev}
 	var n uint32
-	err := windows.WriteFile(h, p, &n, nil)
-	return int(n), err
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	err = windows.ReadFile(c.handle, p, &n, ov)
+	pending := errors.Is(err, windows.ERROR_IO_PENDING)
+	if pending {
+		c.inflight.Add(1)
+	}
+	c.mu.Unlock()
+
+	if pending {
+		err = windows.GetOverlappedResult(c.handle, ov, &n, true)
+		c.inflight.Done()
+	} else if err == nil && n == 0 && len(p) > 0 {
+		_ = windows.GetOverlappedResult(c.handle, ov, &n, false)
+	}
+
+	if err != nil {
+		if errors.Is(err, windows.ERROR_BROKEN_PIPE) {
+			return int(n), io.EOF
+		}
+		return int(n), err
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return int(n), nil
+}
+
+func (c *clientPipeConn) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(ev)
+
+	total := 0
+	for total < len(p) {
+		_ = windows.ResetEvent(ev)
+		ov := &windows.Overlapped{HEvent: ev}
+		var n uint32
+
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return total, io.ErrClosedPipe
+		}
+		err = windows.WriteFile(c.handle, p[total:], &n, ov)
+		pending := errors.Is(err, windows.ERROR_IO_PENDING)
+		if pending {
+			c.inflight.Add(1)
+		}
+		c.mu.Unlock()
+
+		if pending {
+			err = windows.GetOverlappedResult(c.handle, ov, &n, true)
+			c.inflight.Done()
+		} else if err == nil && n == 0 {
+			_ = windows.GetOverlappedResult(c.handle, ov, &n, false)
+		}
+		total += int(n)
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+	}
+	return total, nil
+}
+
+func (c *clientPipeConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		_ = windows.CancelIoEx(c.handle, nil)
+		c.mu.Unlock()
+		c.inflight.Wait()
+		c.closeErr = windows.CloseHandle(c.handle)
+	})
+	return c.closeErr
+}
+
+func pipeWriteOverlapped(h windows.Handle, p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(ev)
+
+	total := 0
+	for total < len(p) {
+		_ = windows.ResetEvent(ev)
+		ov := &windows.Overlapped{HEvent: ev}
+		var n uint32
+		err := windows.WriteFile(h, p[total:], &n, ov)
+		if errors.Is(err, windows.ERROR_IO_PENDING) {
+			err = windows.GetOverlappedResult(h, ov, &n, true)
+		} else if err == nil && n == 0 {
+			_ = windows.GetOverlappedResult(h, ov, &n, false)
+		}
+		total += int(n)
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+	}
+	return total, nil
 }
 
 // nmpwaitWaitForever is WaitNamedPipe's nTimeOut sentinel for an indefinite
@@ -268,7 +517,7 @@ func DialBridge(name string) (io.ReadWriteCloser, error) {
 			0,   // no sharing: this is a duplex byte-mode pipe, one client
 			nil, // default security, not inherited
 			windows.OPEN_EXISTING,
-			0,
+			windows.FILE_FLAG_OVERLAPPED,
 			0,
 		)
 		if err == nil {

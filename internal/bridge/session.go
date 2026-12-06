@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kang-sw/gotto-hando/internal/backend"
@@ -63,7 +64,8 @@ func (s *Session) Handle(ctx context.Context, conn io.ReadWriteCloser) {
 	// without a trailing '\n' fails decodeRequest below like any other
 	// malformed request - the caller sees "malformed request: ...".
 	const maxRequestBytes = 16 * 1024 * 1024
-	line, err := bufio.NewReader(io.LimitReader(conn, maxRequestBytes)).ReadBytes('\n')
+	reader := bufio.NewReader(conn)
+	line, err := readLineBounded(reader, maxRequestBytes)
 	if err != nil && len(line) == 0 {
 		// A same-machine, same-user caller sending nothing at all is not
 		// expected in normal operation; best-effort report and log, no
@@ -107,6 +109,34 @@ func (s *Session) Handle(ctx context.Context, conn io.ReadWriteCloser) {
 	defer cancelTimeout()
 	runCtx, cancel := context.WithCancel(timeoutCtx)
 	defer cancel()
+
+	// Watch the client read side during execution so either a cancel frame
+	// ({"v":1,"cancel":true}\n) or client EOF/disconnect cancels runCtx
+	// immediately instead of waiting for the next OnResult write or deadline.
+	var runDone atomic.Bool
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		for {
+			if runDone.Load() {
+				return
+			}
+			b, rerr := reader.ReadByte()
+			if rerr != nil {
+				if !runDone.Load() {
+					cancel()
+				}
+				return
+			}
+			if b != '\n' && b != '\r' && b != ' ' && b != '\t' {
+				if !runDone.Load() {
+					cancel()
+				}
+				return
+			}
+		}
+	}()
+
 	opt := engine.RunOptions{
 		KeepGoing:  env.KeepGoing,
 		CapOnError: env.CapOnError,
@@ -131,6 +161,21 @@ func (s *Session) Handle(ctx context.Context, conn io.ReadWriteCloser) {
 		},
 	}
 	sum := engine.Run(runCtx, s.Backend, seq, opt)
+
+	// Unblock the cancel-watcher read without closing the write side so the
+	// terminal abort/done frame can still be written cleanly.
+	runDone.Store(true)
+	canUnblock := false
+	if rc, ok := conn.(interface{ CancelRead() }); ok {
+		rc.CancelRead()
+		canUnblock = true
+	} else if rd, ok := conn.(interface{ SetReadDeadline(time.Time) error }); ok {
+		_ = rd.SetReadDeadline(time.Unix(1, 0))
+		canUnblock = true
+	}
+	if canUnblock {
+		<-watchDone
+	}
 
 	if sum.Aborted {
 		_ = output.WriteAbortEvent(conn, true, sum.AbortCode, sum.AbortMsg)
@@ -175,5 +220,28 @@ func (s *Session) handleRequestPerms(conn io.ReadWriteCloser) {
 func (s *Session) logf(format string, args ...any) {
 	if s.Log != nil {
 		s.Log(fmt.Sprintf(format, args...))
+	}
+}
+
+// readLineBounded reads one '\n'-terminated line from r while capping total
+// memory at limit bytes and preserving any bytes buffered after '\n' in r.
+func readLineBounded(r *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(line)+len(frag) > limit {
+			keep := limit - len(line)
+			if keep > 0 {
+				line = append(line, frag[:keep]...)
+			}
+			return line, io.EOF
+		}
+		line = append(line, frag...)
+		if err == nil {
+			return line, nil
+		}
+		if err != bufio.ErrBufferFull {
+			return line, err
+		}
 	}
 }

@@ -319,7 +319,7 @@ cua-batch의 330ms는 Blender 기준 보수치였다. 기본은 100ms로 내리�
 - `-f`와 argv 줄은 **혼용 금지**(exit 2). 결과의 줄 번호가 단일 소스를 가리켜야 에이전트가 자기 입력과 대조할 수 있다(확정).
 - argv 줄도 stdin도 없고 TTY면 `qinfo`를 실행한다. "일단 실행해 보는" 첫 접촉에서 가장 유용한 정보가 연결·권한·세션 상태이기 때문.
 - `--request-perms`는 `local|<dest>` 뒤에 붙는다. 프롬프트가 떠야 하는 머신(로컬 자신 vs 원격 Mac의 브릿지)을 `<dest>`가 결정하므로 위치 인자와 같은 자리다. `--help*`와 `--bridge`는 `<dest>` 없이 단독.
-- 원격 실행 옵션의 분류: 실행 의미에 관여하는 것(`-q --delay --timeout -k --cap-on-error --request-perms`)은 원격 프로세스에 그대로 전달하고, 로컬 파일 시스템·ssh 자체에 관한 것(`--out --remote-bin`)은 로컬에서만 해석한다. `--jsonl --inline-captures`는 래퍼가 항상 원격에 붙이는 내부 형식 옵션이지만 `local`에서도 쓸 수 있는 정규 옵션으로 문서화한다(숨은 플래그를 두지 않기 위해). `--check`/`--ir`은 로컬에서 끝나고 ssh를 띄우지 않는다.
+- 원격 실행 옵션의 분류: 실행 의미에 관여하는 것(`-q --delay --timeout -k --cap-on-error --request-perms`)은 원격 프로세스에 그대로 전달하고, 로컬 파일 시스템·입력 스트림·ssh 자체에 관한 것(`--out --remote-bin --cancel-on-stdin-eof`)은 로컬에서만 해석한다. `--jsonl --inline-captures`는 래퍼가 항상 원격에 붙이는 내부 형식 옵션이지만 `local`에서도 쓸 수 있는 정규 옵션으로 문서화한다(숨은 플래그를 두지 않기 위해). `--check`/`--ir`은 로컬에서 끝나고 ssh를 띄우지 않는다.
 
 ### 7.2 stdout 형식
 

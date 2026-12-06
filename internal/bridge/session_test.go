@@ -804,3 +804,165 @@ func TestHandleParentContextCancel(t *testing.T) {
 		t.Fatalf("events[5] = %+v, want done with err=1 held_released=1", events[5])
 	}
 }
+
+type cleanupCheckBackend struct {
+	*dryrun.Backend
+	mu               sync.Mutex
+	keyUpHasDeadline []bool
+	keyUpLive        []bool
+}
+
+func (b *cleanupCheckBackend) KeyUp(ctx context.Context, key string) error {
+	b.mu.Lock()
+	_, hasDL := ctx.Deadline()
+	b.keyUpHasDeadline = append(b.keyUpHasDeadline, hasDL)
+	b.keyUpLive = append(b.keyUpLive, ctx.Err() == nil)
+	b.mu.Unlock()
+	return b.Backend.KeyUp(ctx, key)
+}
+
+// (n) Client sending a cancel frame mid-sleep cancels the in-flight run
+// immediately, runs bounded releaseAll, and streams E_CANCELED, skip, warn,
+// and done over the same connection.
+func TestHandleClientCancelFrameCancelsAndStreamsDone(t *testing.T) {
+	seq := parseSeq(t, "kd[]shift", "sleep[]10s", "k[]a")
+	be := &cleanupCheckBackend{Backend: &dryrun.Backend{}}
+	sess := &bridge.Session{Backend: be}
+
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		sess.Handle(context.Background(), server)
+		close(done)
+	}()
+
+	reqDone := make(chan struct{})
+	go func() {
+		writeRequest(t, client, seq, bridge.RunEnvelope{DeadlineMS: 15000})
+		close(reqDone)
+	}()
+
+	start := time.Now()
+	sc := bufio.NewScanner(client)
+	var events []event
+	sentCancel := false
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var raw map[string]any
+		if err := json.Unmarshal([]byte(line), &raw); err != nil {
+			t.Fatalf("decode event %q: %v", line, err)
+		}
+		ev := event{raw: raw}
+		if v, ok := raw["event"].(string); ok {
+			ev.Event = v
+		}
+		if v, ok := raw["line"].(float64); ok {
+			ev.Line = int(v)
+		}
+		if v, ok := raw["status"].(string); ok {
+			ev.Status = v
+		}
+		if v, ok := raw["cmd"].(string); ok {
+			ev.Cmd = v
+		}
+		events = append(events, ev)
+		if !sentCancel && ev.Status == "ok" && ev.Cmd == "kd" {
+			sentCancel = true
+			<-reqDone
+			go func() {
+				if _, err := client.Write(append(bridge.EncodeCancel(), '\n')); err != nil {
+					t.Errorf("write cancel frame: %v", err)
+				}
+			}()
+		}
+	}
+	<-done
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("cancel took %s, want well under 1s", elapsed)
+	}
+	if !sentCancel {
+		t.Fatalf("did not observe kd ok before EOF: %+v", events)
+	}
+	if len(events) != 6 {
+		t.Fatalf("events = %+v, want 6 (start, ok, err, skip, warn, done)", events)
+	}
+	if events[2].Status != "err" || events[2].raw["code"] != "E_CANCELED" {
+		t.Fatalf("events[2] = %+v, want err/E_CANCELED", events[2])
+	}
+	if events[3].Status != "skip" {
+		t.Fatalf("events[3] = %+v, want skip", events[3])
+	}
+	if events[4].Status != "warn" || events[4].Cmd != "kd" {
+		t.Fatalf("events[4] = %+v, want warn/kd", events[4])
+	}
+	if events[5].Event != "done" || events[5].raw["err"] != float64(1) || events[5].raw["held_released"] != float64(1) {
+		t.Fatalf("events[5] = %+v, want done with err=1 held_released=1", events[5])
+	}
+	if len(be.keyUpLive) != 1 || !be.keyUpLive[0] || !be.keyUpHasDeadline[0] {
+		t.Fatalf("KeyUp cleanup ctx live=%v hasDeadline=%v, want [true]/[true]", be.keyUpLive, be.keyUpHasDeadline)
+	}
+	for _, c := range be.Calls {
+		if c == "KeyDown a" {
+			t.Fatalf("calls = %v, line 3 (k[]a) must not run after cancel", be.Calls)
+		}
+	}
+}
+
+// (o) Client closing the connection mid-sleep cancels the in-flight run
+// immediately via EOF detection (without waiting for sleep or the next write)
+// and releases held keys under a bounded cleanup context.
+func TestHandleClientCloseMidSleepCancelsAndReleasesHeldKey(t *testing.T) {
+	seq := parseSeq(t, "kd[]shift", "sleep[]10s", "k[]a")
+	be := &cleanupCheckBackend{Backend: &dryrun.Backend{}}
+	sess := &bridge.Session{Backend: be}
+
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		sess.Handle(context.Background(), server)
+		close(done)
+	}()
+
+	reqDone := make(chan struct{})
+	go func() {
+		writeRequest(t, client, seq, bridge.RunEnvelope{DeadlineMS: 15000})
+		close(reqDone)
+	}()
+
+	sc := bufio.NewScanner(client)
+	for i := 0; i < 2; i++ {
+		if !sc.Scan() {
+			t.Fatalf("scan %d: %v", i, sc.Err())
+		}
+	}
+	<-reqDone
+	start := time.Now()
+	_ = client.Close()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Handle did not cancel promptly after client closed conn mid-sleep")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("cancel after close took %s, want well under 1s", elapsed)
+	}
+	foundRelease := false
+	for _, c := range be.Calls {
+		if c == "KeyUp shift" {
+			foundRelease = true
+		}
+		if c == "KeyDown a" {
+			t.Fatalf("calls = %v, line 3 (k[]a) must not run after client close", be.Calls)
+		}
+	}
+	if !foundRelease {
+		t.Fatalf("calls = %v, want KeyUp shift after client close", be.Calls)
+	}
+	if len(be.keyUpLive) != 1 || !be.keyUpLive[0] || !be.keyUpHasDeadline[0] {
+		t.Fatalf("KeyUp cleanup ctx live=%v hasDeadline=%v, want [true]/[true]", be.keyUpLive, be.keyUpHasDeadline)
+	}
+}

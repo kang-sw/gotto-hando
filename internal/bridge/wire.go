@@ -83,6 +83,22 @@ func EncodeRequestPerms() []byte {
 	return b
 }
 
+// cancelBody is the optional mid-run cancellation frame a client may write
+// after its request line so Session.Handle cancels the in-flight run promptly
+// while keeping the connection open to deliver E_CANCELED, releaseAll warns,
+// and the terminal done frame.
+type cancelBody struct {
+	V      int  `json:"v"`
+	Cancel bool `json:"cancel"`
+}
+
+// EncodeCancel builds the bridge cancel frame body (`{"v":1,"cancel":true}`,
+// no trailing newline; callers append '\n').
+func EncodeCancel() []byte {
+	b, _ := json.Marshal(cancelBody{V: ir.SchemaVersion, Cancel: true})
+	return b
+}
+
 // EncodeRequest builds one bridge request body: seq's IR JSON compacted to
 // a single line (ir.Marshal's own output is pretty-printed for readability
 // and cannot be used as-is under the newline-delimited framing above) with

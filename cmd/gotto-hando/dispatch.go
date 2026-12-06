@@ -230,8 +230,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			},
 		})
 		if sum.Aborted {
-			_ = output.WriteAbortEvent(stderr, false, sum.AbortCode, sum.AbortMsg)
-			return sum.Exit
+			return abort(sum.AbortCode, sum.AbortMsg)
 		}
 		_ = output.WriteDone(stdout, false, sum.Done)
 		return sum.Exit

@@ -65,9 +65,22 @@ func runBridge(opts parsedOptions, stdout, stderr io.Writer, abort func(output.E
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	watchDone := make(chan struct{})
+	closeDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		_ = listener.Close()
+		defer close(closeDone)
+		select {
+		case <-ctx.Done():
+			// PipeListener.Close only cancels an idle Accept; when a
+			// sess.Handle(ctx, conn) is active it defers handle teardown until
+			// Handle finishes releaseAll, flushes terminal frames, and closes conn.
+			_ = listener.Close()
+		case <-watchDone:
+		}
+	}()
+	defer func() {
+		close(watchDone)
+		<-closeDone
 	}()
 
 	writeBridgeBanner(stderr)
@@ -145,6 +158,9 @@ var dialBridge = winbackend.DialBridge
 // Detail/Extra text from the JSONL-only wire (help-remote.txt SESSION
 // BRIDGE).
 func forwardToBridge(ctx context.Context, opts parsedOptions, seq *ir.Sequence, stdout, stderr io.Writer, abort func(output.ErrorCode, string) int) int {
+	if err := ctx.Err(); err != nil {
+		return abort(output.ECanceled, "run canceled")
+	}
 	username, err := winbackend.CurrentUsername()
 	if err != nil {
 		return abort(output.ESession, "start `gotto-hando --bridge` in the logged-on GUI session")
@@ -154,16 +170,6 @@ func forwardToBridge(ctx context.Context, opts parsedOptions, seq *ir.Sequence, 
 		return abort(output.ESession, "start `gotto-hando --bridge` in the logged-on GUI session")
 	}
 	defer conn.Close()
-
-	doneWatch := make(chan struct{})
-	defer close(doneWatch)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-doneWatch:
-		}
-	}()
 
 	req, err := bridge.EncodeRequest(seq, bridge.RunEnvelope{
 		DeadlineMS: resolvedTimeoutMS(opts),
@@ -177,6 +183,8 @@ func forwardToBridge(ctx context.Context, opts parsedOptions, seq *ir.Sequence, 
 	if _, err := conn.Write(append(req, '\n')); err != nil {
 		return abort(output.EConnect, "bridge connection failed: "+err.Error())
 	}
+	stopCancelWatch := startBridgeCancelWatcher(ctx, conn)
+	defer stopCancelWatch()
 
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 4096), 16*1024*1024)

@@ -135,6 +135,10 @@ func Run(ctx context.Context, be backend.Backend, seq *ir.Sequence, opt RunOptio
 		}
 		return Summary{Aborted: true, AbortCode: code, AbortMsg: msg, Exit: output.AbortExit(code)}
 	}
+	if err := ctx.Err(); err != nil {
+		code := ctxErrCode(err)
+		return Summary{Aborted: true, AbortCode: code, AbortMsg: ctxErrMsg(err), Exit: output.AbortExit(code)}
+	}
 	if opt.OnStart != nil {
 		opt.OnStart()
 	}
@@ -196,7 +200,13 @@ func Run(ctx context.Context, be backend.Backend, seq *ir.Sequence, opt RunOptio
 		r := st.execute(ctx, op)
 		r.TMS = time.Since(opStart).Milliseconds()
 		ctxStopped := false
-		if err := ctx.Err(); err != nil && r.Status == "err" {
+		if err := ctx.Err(); err != nil && !stopReported {
+			if r.Status != "err" && op.Kind != ir.KindExec {
+				r.Detail = ""
+				r.Extra = nil
+				r.JSON = nil
+			}
+			r.Status = "err"
 			r.ErrCode = ctxErrCode(err)
 			r.ErrMsg = ctxErrMsg(err)
 			stopReported = true
