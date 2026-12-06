@@ -465,7 +465,10 @@ func (c *clientPipeConn) Close() error {
 
 // pipeReadOverlapped executes one overlapped ReadFile initiated by start. When
 // start reports pending == true, it waits via GetOverlappedResult and then
-// invokes onPendingDone (if non-nil).
+// invokes onPendingDone (if non-nil). Both ERROR_BROKEN_PIPE (peer closed its
+// handle) and ERROR_PIPE_NOT_CONNECTED (server called DisconnectNamedPipe to
+// reuse or tear down the pipe instance) indicate peer EOF on a connected named
+// pipe.
 func pipeReadOverlapped(
 	h windows.Handle,
 	p []byte,
@@ -491,7 +494,7 @@ func pipeReadOverlapped(
 	}
 
 	if err != nil {
-		if errors.Is(err, windows.ERROR_BROKEN_PIPE) {
+		if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
 			return int(n), io.EOF
 		}
 		return int(n), err

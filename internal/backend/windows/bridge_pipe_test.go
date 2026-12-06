@@ -78,6 +78,10 @@ func TestPipeConnCloseFlushesTerminalFrameBeforeDisconnect(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Close did not finish after client consumed terminal frame")
 	}
+	var eofBuf [1]byte
+	if n, err := client.Read(eofBuf[:]); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("client Read after server DisconnectNamedPipe = (%d, %v), want (0, io.EOF)", n, err)
+	}
 
 	nextAccepted := acceptBridgePipe(t, l)
 	nextClient, err := DialBridge(name)
