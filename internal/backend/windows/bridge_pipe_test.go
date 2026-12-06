@@ -395,3 +395,51 @@ func TestPipeConnPreRequestCancelAndListenerCloseReleasesHandle(t *testing.T) {
 		t.Fatal("DialBridge succeeded after pre-request cancel + listener close, want error")
 	}
 }
+
+func TestClientPipeConnSetWriteDeadlineNonDestructive(t *testing.T) {
+	name := uniqueBridgePipeName(t)
+	l, err := listenBridgeAt(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	accepted := acceptBridgePipe(t, l)
+	client, err := DialBridge(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server := <-accepted
+	defer server.Close()
+
+	wd, ok := client.(interface{ SetWriteDeadline(time.Time) error })
+	if !ok {
+		t.Fatalf("client conn %T does not implement SetWriteDeadline", client)
+	}
+
+	// Past deadline fails Write with os.ErrDeadlineExceeded without closing the pipe.
+	if err := wd.SetWriteDeadline(time.Unix(1, 0)); err != nil {
+		t.Fatalf("SetWriteDeadline(past): %v", err)
+	}
+	if _, err := client.Write([]byte("blocked\n")); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Write after past deadline err = %v, want os.ErrDeadlineExceeded", err)
+	}
+
+	// Clearing the deadline allows subsequent Writes on the same live pipe.
+	if err := wd.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatalf("SetWriteDeadline(zero): %v", err)
+	}
+	const payload = "after-clear\n"
+	if _, err := client.Write([]byte(payload)); err != nil {
+		t.Fatalf("Write after clearing deadline: %v", err)
+	}
+
+	buf := make([]byte, len(payload))
+	if _, err := io.ReadFull(server, buf); err != nil {
+		t.Fatalf("server ReadFull: %v", err)
+	}
+	if string(buf) != payload {
+		t.Fatalf("server read = %q, want %q", buf, payload)
+	}
+}

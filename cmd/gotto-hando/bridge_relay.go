@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"time"
 
@@ -171,19 +173,27 @@ func okMissing(ok bool) string {
 // const) so tests can shorten the wait.
 var bridgeCancelGrace = 5 * time.Second
 
+// writeDeadliner is satisfied by macOS *net.UnixConn, Windows *clientPipeConn,
+// and *net.TCPConn/net.Pipe() so writeBridgeRequest can interrupt a blocking
+// request upload non-destructively without closing a connection whose full
+// request line was already committed.
+type writeDeadliner interface {
+	SetWriteDeadline(time.Time) error
+}
+
 // writeBridgeRequest writes the initial request frame to conn while honoring
 // ctx cancellation during a blocking Write (e.g., bridge busy with another run
-// and the socket buffer fills). If ctx cancels before Write completes, conn is
-// closed to unblock Write immediately. Once Write returns, the pre-write
-// watcher is disarmed and joined before returning so it can never race with
-// startBridgeCancelWatcher; if the watcher closed conn (even if Write returned
-// nil concurrently), writeBridgeRequest returns ctx.Err() rather than nil so
-// the caller never proceeds to read from an already-closed connection.
+// and the socket buffer fills). When conn supports SetWriteDeadline, ctx
+// cancellation trips the write deadline non-destructively so a request whose
+// full bytes were already committed clears the deadline and hands off to
+// startBridgeCancelWatcher (sending {"v":1,"cancel":true}\n for E_CANCELED +
+// releaseAll + done). Only an incomplete/failed upload or a conn without
+// SetWriteDeadline closes conn and returns ctx.Err()/writeErr.
 func writeBridgeRequest(ctx context.Context, conn io.ReadWriteCloser, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var closeMu sync.Mutex
+	var mu sync.Mutex
 	disarmed := false
 	closedByWatcher := false
 	writeDone := make(chan struct{})
@@ -192,38 +202,51 @@ func writeBridgeRequest(ctx context.Context, conn io.ReadWriteCloser, data []byt
 		defer close(watchExited)
 		select {
 		case <-ctx.Done():
-			closeMu.Lock()
+			mu.Lock()
 			if !disarmed {
-				closedByWatcher = true
-				_ = conn.Close()
+				if wd, ok := conn.(writeDeadliner); ok {
+					if err := wd.SetWriteDeadline(time.Unix(1, 0)); err != nil {
+						closedByWatcher = true
+						_ = conn.Close()
+					}
+				} else {
+					closedByWatcher = true
+					_ = conn.Close()
+				}
 			}
-			closeMu.Unlock()
+			mu.Unlock()
 		case <-writeDone:
 		}
 	}()
-	_, writeErr := conn.Write(data)
-	closeMu.Lock()
+	n, writeErr := conn.Write(data)
+	mu.Lock()
 	disarmed = true
 	closed := closedByWatcher
-	closeMu.Unlock()
+	mu.Unlock()
 	close(writeDone)
 	<-watchExited
-	if closed {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
+
+	if !closed && n == len(data) && (writeErr == nil || errors.Is(writeErr, os.ErrDeadlineExceeded)) {
+		if wd, ok := conn.(writeDeadliner); ok {
+			if err := wd.SetWriteDeadline(time.Time{}); err != nil {
+				_ = conn.Close()
+				if cerr := ctx.Err(); cerr != nil {
+					return cerr
+				}
+				return err
+			}
 		}
-		if writeErr != nil {
-			return writeErr
-		}
-		return context.Canceled
+		return nil
+	}
+
+	_ = conn.Close()
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
 	}
 	if writeErr != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
 		return writeErr
 	}
-	return nil
+	return io.ErrShortWrite
 }
 
 // startBridgeCancelWatcher monitors ctx after the bridge request has been sent.

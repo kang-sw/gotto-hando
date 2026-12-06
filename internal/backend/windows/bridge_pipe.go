@@ -14,9 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/user"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -327,17 +329,66 @@ func (c *pipeConn) Close() error {
 }
 
 // clientPipeConn wraps a client-side overlapped dial (DialBridge). Concurrent
-// Read (response scanner) and Write (cancel frame) run independently on the
-// overlapped handle; Close cancels pending I/O, waits for active overlapped
-// calls to unwind, and then closes the handle.
+// Read (response scanner) and Write (request/cancel frame) run independently on
+// the overlapped handle; SetWriteDeadline supports non-destructive write
+// timeouts/cancellations via per-OVERLAPPED CancelIoEx without closing the
+// pipe; Close cancels pending I/O, waits for active overlapped calls to unwind,
+// and then closes the handle.
 type clientPipeConn struct {
 	handle windows.Handle
 
-	mu        sync.Mutex
-	closed    bool
-	inflight  sync.WaitGroup
-	closeOnce sync.Once
-	closeErr  error
+	mu                    sync.Mutex
+	closed                bool
+	inflight              sync.WaitGroup
+	writeDeadlineExceeded bool
+	activeWriteOv         *windows.Overlapped
+	writeTimer            *time.Timer
+	closeOnce             sync.Once
+	closeErr              error
+}
+
+// SetWriteDeadline sets the deadline for future and currently pending Write
+// calls without closing the pipe. A zero time clears the deadline; a past or
+// expiring deadline cancels only the active overlapped write (via per-OVERLAPPED
+// CancelIoEx) so Read and subsequent Writes after clearing remain usable.
+func (c *clientPipeConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.writeTimer != nil {
+		c.writeTimer.Stop()
+		c.writeTimer = nil
+	}
+	if c.closed {
+		return io.ErrClosedPipe
+	}
+	if t.IsZero() {
+		c.writeDeadlineExceeded = false
+		return nil
+	}
+	now := time.Now()
+	if !t.After(now) {
+		c.writeDeadlineExceeded = true
+		if c.activeWriteOv != nil {
+			_ = windows.CancelIoEx(c.handle, c.activeWriteOv)
+		}
+		return nil
+	}
+	c.writeDeadlineExceeded = false
+	var timer *time.Timer
+	timer = time.AfterFunc(t.Sub(now), func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed || c.writeTimer != timer {
+			return
+		}
+		c.writeTimer = nil
+		c.writeDeadlineExceeded = true
+		if c.activeWriteOv != nil {
+			_ = windows.CancelIoEx(c.handle, c.activeWriteOv)
+		}
+	})
+	c.writeTimer = timer
+	return nil
 }
 
 func (c *clientPipeConn) Read(p []byte) (int, error) {
@@ -369,15 +420,29 @@ func (c *clientPipeConn) Write(p []byte) (int, error) {
 			if c.closed {
 				return false, io.ErrClosedPipe
 			}
+			if c.writeDeadlineExceeded {
+				return false, os.ErrDeadlineExceeded
+			}
 			err := windows.WriteFile(c.handle, chunk, n, ov)
 			pending := errors.Is(err, windows.ERROR_IO_PENDING)
 			if pending {
 				c.inflight.Add(1)
+				c.activeWriteOv = ov
 			}
 			return pending, err
 		},
-		func() {
+		func(ov *windows.Overlapped, err error) error {
+			c.mu.Lock()
+			if c.activeWriteOv == ov {
+				c.activeWriteOv = nil
+			}
+			deadlineHit := c.writeDeadlineExceeded
+			c.mu.Unlock()
 			c.inflight.Done()
+			if errors.Is(err, windows.ERROR_OPERATION_ABORTED) && deadlineHit {
+				return os.ErrDeadlineExceeded
+			}
+			return err
 		},
 	)
 }
@@ -386,6 +451,10 @@ func (c *clientPipeConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
 		c.closed = true
+		if c.writeTimer != nil {
+			c.writeTimer.Stop()
+			c.writeTimer = nil
+		}
 		_ = windows.CancelIoEx(c.handle, nil)
 		c.mu.Unlock()
 		c.inflight.Wait()
@@ -435,12 +504,13 @@ func pipeReadOverlapped(
 
 // pipeWriteOverlapped writes all of p via overlapped WriteFile chunks initiated
 // by start. When start reports pending == true, it waits via
-// GetOverlappedResult and then invokes onPendingDone (if non-nil).
+// GetOverlappedResult and then invokes onPendingDone (if non-nil), which may
+// translate the completion error (e.g., ERROR_OPERATION_ABORTED -> os.ErrDeadlineExceeded).
 func pipeWriteOverlapped(
 	h windows.Handle,
 	p []byte,
 	start func(chunk []byte, ov *windows.Overlapped, n *uint32) (pending bool, err error),
-	onPendingDone func(),
+	onPendingDone func(ov *windows.Overlapped, err error) error,
 ) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -460,7 +530,7 @@ func pipeWriteOverlapped(
 		if pending {
 			err = windows.GetOverlappedResult(h, ov, &n, true)
 			if onPendingDone != nil {
-				onPendingDone()
+				err = onPendingDone(ov, err)
 			}
 		} else if err == nil && n == 0 {
 			_ = windows.GetOverlappedResult(h, ov, &n, false)
