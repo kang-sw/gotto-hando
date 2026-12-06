@@ -176,10 +176,16 @@ var bridgeCancelGrace = 5 * time.Second
 // and the socket buffer fills). If ctx cancels before Write completes, conn is
 // closed to unblock Write immediately. Once Write returns, the pre-write
 // watcher is disarmed and joined before returning so it can never race with
-// startBridgeCancelWatcher.
+// startBridgeCancelWatcher; if the watcher closed conn (even if Write returned
+// nil concurrently), writeBridgeRequest returns ctx.Err() rather than nil so
+// the caller never proceeds to read from an already-closed connection.
 func writeBridgeRequest(ctx context.Context, conn io.ReadWriteCloser, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var closeMu sync.Mutex
 	disarmed := false
+	closedByWatcher := false
 	writeDone := make(chan struct{})
 	watchExited := make(chan struct{})
 	go func() {
@@ -188,19 +194,36 @@ func writeBridgeRequest(ctx context.Context, conn io.ReadWriteCloser, data []byt
 		case <-ctx.Done():
 			closeMu.Lock()
 			if !disarmed {
+				closedByWatcher = true
 				_ = conn.Close()
 			}
 			closeMu.Unlock()
 		case <-writeDone:
 		}
 	}()
-	_, err := conn.Write(data)
+	_, writeErr := conn.Write(data)
 	closeMu.Lock()
 	disarmed = true
+	closed := closedByWatcher
 	closeMu.Unlock()
 	close(writeDone)
 	<-watchExited
-	return err
+	if closed {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if writeErr != nil {
+			return writeErr
+		}
+		return context.Canceled
+	}
+	if writeErr != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		return writeErr
+	}
+	return nil
 }
 
 // startBridgeCancelWatcher monitors ctx after the bridge request has been sent.
