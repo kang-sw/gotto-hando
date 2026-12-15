@@ -1,0 +1,17 @@
+{
+  "meta": {
+    "schema": 1,
+    "last_gc": "2026-12-15T15:21:05Z"
+  },
+  "registrations": {
+    "260907-epic-gotto-hando-v1": {
+      "registered_at": "2026-12-15T15:21:05Z"
+    },
+    "260907-feat-darwin-backend": {
+      "registered_at": "2026-12-15T15:21:05Z"
+    },
+    "260907-feat-post-v1-extensions": {
+      "registered_at": "2026-12-15T15:21:05Z"
+    }
+  }
+}
