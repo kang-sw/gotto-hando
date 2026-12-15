@@ -24,6 +24,18 @@ Read at every session start, before other action:
 
 ### Review Policy
 
+<!-- Optional. This section's single `text` code fence is the one home for
+     every review-policy key: `review-track`, `release-boundary`,
+     `rendezvous-backend`, and `full-suite`. A second `### Review Policy`
+     section would be shadowed by the first. When declaring a value, use:
+
+       full-suite: <command or manual path | none>
+
+     The range review sweep runs the declared full suite in parallel with
+     its reviewers and clears a range only when it passes. Absent or `none`
+     runs no suite. Leave the section body empty until the project declares
+     a value. -->
+
 ```text
 review-track: main
 ```
@@ -113,4 +125,4 @@ Auto-create one commit per logical unit. Include `## AI Context` explaining why 
      `## Project Orientation` section or the `repo` note layer; a procedure
      goes in `ai-docs/manuals/`. -->
 
-<!-- Template Version: v0052 -->
+<!-- Template Version: v0053 -->
