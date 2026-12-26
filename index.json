@@ -20,7 +20,10 @@
         "clone_id": "fa937bd98e0ecedc",
         "track": "main",
         "phase": "active",
-        "touched_at": "2026-12-26T12:16:27Z"
+        "touched_at": "2026-12-26T12:17:15Z",
+        "impl": {
+          "branch": "impl/main/acre-pull-lint"
+        }
       }
     }
   }
