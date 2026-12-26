@@ -12,36 +12,40 @@ import (
 	"github.com/kang-sw/gotto-hando/assets"
 	"github.com/kang-sw/gotto-hando/internal/engine"
 	"github.com/kang-sw/gotto-hando/internal/output"
+	"github.com/kang-sw/gotto-hando/internal/update"
 )
 
 // run implements the Phase 1 priority-ordered decision tree (CONCEPT.md
 // ch.12 puts arg parsing / dest resolution / --bridge / --help branching
 // directly in cmd/gotto-hando). See the Phase 1 plan
 // (ai-docs/.plans/2026-09/08-0843-260907-feat-cli-core-phase1.md) for the
-// exact ordering this follows:
+// original ordering; --update (step 2) was added later:
 //  1. any --help* flag (leftmost wins) -> print it verbatim, ignore
 //     everything else, exit 0.
-//  2. --version (and no help flag) -> print the version, exit 0.
-//  3. --expect-version mismatch -> stderr message, exit 3.
-//  4. --bridge -> runs the session bridge (windows: the real named-pipe
+//  2. --update -> as the only argument, replace this executable with the
+//     latest release (update.go), exit 0, 1 or 2; mixed with anything else,
+//     --version included, usage error from parseArgs, exit 2.
+//  3. --version -> print the version, exit 0.
+//  4. --expect-version mismatch -> stderr message, exit 3.
+//  5. --bridge -> runs the session bridge (windows: the real named-pipe
 //     listener, 260908-feat-remote-ssh Phase 0; every other GOOS: still
 //     not implemented, abort E_VALIDATE, exit 2 - unchanged from before
 //     this ticket).
-//  5. `local --remote-bin ...` -> not implemented, abort E_VALIDATE, exit
-//     2 (--remote-bin only matters for dest != "local", step 8 below).
-//  6. --request-perms -> dest == "local": the platform's own
+//  6. `local --remote-bin ...` -> not implemented, abort E_VALIDATE, exit
+//     2 (--remote-bin only matters for dest != "local", step 10 below).
+//  7. --request-perms -> dest == "local": the platform's own
 //     requestPerms (darwin: real prompts; every other GOOS: usage error);
 //     dest != "local": runRemote.go's runRemoteRequestPerms (260908-feat-
 //     remote-ssh Phase 1).
-//  7. -f and [line ...] both given -> abort E_VALIDATE, exit 2.
-//  8. --check / --ir -> collect lines, then parse/inline/validate them
+//  8. -f and [line ...] both given -> abort E_VALIDATE, exit 2.
+//  9. --check / --ir -> collect lines, then parse/inline/validate them
 //     (analyze): on failure, empty stdout + E_SYNTAX/E_VALIDATE
 //     diagnostics on stderr, exit 2; --check success prints "ok <n>
 //     lines" and --ir success prints the IR JSON, both exit 0. Never
 //     connects (bypasses dest resolution).
-//  9. collect lines and parse/inline/validate them for every remaining
+//  10. collect lines and parse/inline/validate them for every remaining
 //     invocation (both dest == "local" and dest != "local" need the same
-//     local parse - the failure contract is identical to step 8's).
+//     local parse - the failure contract is identical to step 9's).
 //     dest == "local": build the platform backend (darwin/windows; every
 //     other GOOS still aborts E_VALIDATE, dispatch_other.go/dispatch_dryrun.go)
 //     and run engine.Run against it, printing Preflight aborts or streaming
@@ -53,6 +57,15 @@ import (
 //     Phase 1) - help-remote.txt HOW IT WORKS, help.txt DESTINATIONS
 //     :830-864.
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return runWithUpdate(args, stdin, stdout, stderr, func() update.Config {
+		return update.DefaultConfig(version())
+	})
+}
+
+// runWithUpdate is run with the --update configuration supplied by the
+// caller, so that tests can point it at a local server and a fixture
+// executable. updateConfig is called only for a valid --update.
+func runWithUpdate(args []string, stdin io.Reader, stdout, stderr io.Writer, updateConfig func() update.Config) int {
 	for _, a := range args {
 		switch a {
 		case "--help":
@@ -74,6 +87,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "usage error: %v\n", err)
 		return output.ExitValidation
+	}
+
+	if opts.Update {
+		return runUpdate(updateConfig(), stdout, stderr)
 	}
 
 	if opts.Version {
