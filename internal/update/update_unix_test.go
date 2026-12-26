@@ -149,24 +149,3 @@ func TestUnixDirectoryTurnsReadOnly(t *testing.T) {
 		f.wantNotes(t, "could not remove staged update "+stages[0])
 	})
 }
-
-func TestUnixRenameFailureDiscardsStage(t *testing.T) {
-	f := newRunFixture(t, "darwin")
-	f.asset = func(w http.ResponseWriter, r *http.Request) {
-		// A file cannot be renamed over a directory.
-		if err := os.Rename(f.path(swapTarget), f.path("moved")); err != nil {
-			t.Error(err)
-		}
-		if err := os.Mkdir(f.path(swapTarget), 0o755); err != nil {
-			t.Error(err)
-		}
-		io.WriteString(w, updateImage)
-	}
-	result, _, err := f.run(t)
-	wantError(t, err, "replace "+f.path(swapTarget))
-	if result != (Result{}) {
-		t.Errorf("Run = %+v with an error", result)
-	}
-	f.wantFiles(t, map[string]string{swapTarget: "dir", "moved": originalImage})
-	f.wantNotes(t)
-}

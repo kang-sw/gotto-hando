@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -246,6 +247,73 @@ func TestRunRejectsTarget(t *testing.T) {
 					t.Errorf("Run = %+v after requests %q, want no result and no download", result, requests)
 				}
 				f.wantFiles(t, map[string]string{swapTarget: originalImage})
+				f.wantNotes(t)
+			})
+		}
+	})
+}
+
+// The target may be removed or replaced while the release downloads. Neither
+// platform's replacement may then act on whatever is at that path.
+func TestRunRejectsChangedTarget(t *testing.T) {
+	const moved = "moved"
+	eachPlatform(t, func(t *testing.T, goos string) {
+		for _, tc := range []struct {
+			name   string
+			change func(f *runFixture) error // runs with the original at moved
+			want   string
+			files  map[string]string // besides moved
+		}{
+			{"removed", func(f *runFixture) error { return nil }, "inspect", nil},
+			{"directory", func(f *runFixture) error {
+				return os.Mkdir(f.path(swapTarget), 0o755)
+			}, "changed", map[string]string{swapTarget: "dir"}},
+			// Even a link to the original itself is not the file to replace.
+			{"symlink", func(f *runFixture) error {
+				return os.Symlink(moved, f.path(swapTarget))
+			}, "changed", map[string]string{swapTarget: originalImage}},
+			// The original still exists, so its file ID cannot be reused here.
+			{"another file", func(f *runFixture) error {
+				return os.WriteFile(f.path(swapTarget), []byte("another executable"), 0o755)
+			}, "changed", map[string]string{swapTarget: "another executable"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newRunFixture(t, goos)
+				// A rejected update must not start the Windows swap either.
+				f.write(t, backupName("stale"), "stale")
+				if tc.name == "symlink" && runtime.GOOS == "windows" {
+					if err := os.Symlink(moved, filepath.Join(t.TempDir(), "probe")); err != nil {
+						t.Skipf("cannot create symbolic links: %v", err)
+					}
+				}
+				var changed fs.FileInfo
+				f.asset = func(w http.ResponseWriter, r *http.Request) {
+					if err := os.Rename(f.path(swapTarget), f.path(moved)); err != nil {
+						t.Error(err)
+					}
+					if err := tc.change(f); err != nil {
+						t.Error(err)
+					}
+					changed, _ = os.Lstat(f.path(swapTarget))
+					io.WriteString(w, updateImage)
+				}
+
+				result, _, err := f.run(t)
+				wantError(t, err, tc.want, f.path(swapTarget), "nothing was replaced", "run --update again")
+				if result != (Result{}) {
+					t.Errorf("Run = %+v with an error", result)
+				}
+				want := map[string]string{moved: originalImage, backupName("stale"): "stale"}
+				maps.Copy(want, tc.files)
+				f.wantFiles(t, want)
+				after, err := os.Lstat(f.path(swapTarget))
+				if changed == nil {
+					if !errors.Is(err, fs.ErrNotExist) {
+						t.Errorf("Lstat(target) = %v, want it to stay removed", err)
+					}
+				} else if err != nil || after.Mode().Type() != changed.Mode().Type() {
+					t.Errorf("target after Run = %v, %v; want type %v", after, err, changed.Mode().Type())
+				}
 				f.wantNotes(t)
 			})
 		}

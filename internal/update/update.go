@@ -38,21 +38,47 @@ func Run(c Config, stderr io.Writer) (Result, error) {
 	if !info.Mode().IsRegular() {
 		return Result{}, fmt.Errorf("update target %s is not a regular file", target)
 	}
+	// On Windows, Lstat leaves the file ID to be loaded by path at the first
+	// SameFile call. Comparing info with itself loads it now; loading it after
+	// the download would identify whatever is at target by then.
+	if !os.SameFile(info, info) {
+		return Result{}, fmt.Errorf("inspect the running executable: cannot identify %s", target)
+	}
 
 	stage, err := c.stageRelease(version, asset, filepath.Dir(target), stderr)
 	if err != nil {
 		return Result{}, err
 	}
-	if c.GOOS == "windows" {
-		err = newWindowsSwap(stderr).replace(stage, target)
-	} else if err = os.Rename(stage, target); err != nil {
-		err = fmt.Errorf("replace %s: %w; the original was left unchanged", target, err)
+	// The download takes long enough for the target to be removed or replaced.
+	// This does not serialize with other processes: a change between the check
+	// and the rename goes unnoticed.
+	if err = checkUnchanged(target, info); err == nil {
+		if c.GOOS == "windows" {
+			err = newWindowsSwap(stderr).replace(stage, target)
+		} else if err = os.Rename(stage, target); err != nil {
+			err = fmt.Errorf("replace %s: %w; the original was left unchanged", target, err)
+		}
 	}
 	if err != nil {
 		discardStage(stage, stderr)
 		return Result{}, err
 	}
 	return Result{Version: version, Path: target}, nil
+}
+
+// checkUnchanged reports an error unless target is still the regular file that
+// original describes. It does not open target for reading, so a holder that
+// denies sharing is left for the replacement to report.
+func checkUnchanged(target string, original fs.FileInfo) error {
+	const advice = "nothing was replaced, check the file and run --update again"
+	current, err := os.Lstat(target)
+	if err != nil {
+		return fmt.Errorf("inspect update target %s after the download: %w; %s", target, err, advice)
+	}
+	if !current.Mode().IsRegular() || !os.SameFile(original, current) {
+		return fmt.Errorf("update target %s changed during the download; %s", target, advice)
+	}
+	return nil
 }
 
 // stageRelease downloads asset to a new file in dir and returns its path once
