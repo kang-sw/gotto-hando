@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -218,9 +219,12 @@ func TestDownloadStreamsPinnedAsset(t *testing.T) {
 		}
 		w.Write(content)
 	})
+	var mu sync.Mutex
 	var paths []string
 	server := tlsServer(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		paths = append(paths, r.URL.Path)
+		mu.Unlock()
 		if r.Header.Get("Authorization") != "" {
 			t.Error("download host received Authorization")
 		}
@@ -230,6 +234,8 @@ func TestDownloadStreamsPinnedAsset(t *testing.T) {
 		}
 		http.Redirect(w, r, cdn.URL+"/asset?sig=x", http.StatusFound)
 	})
+	// Each request gets a connection, and so a handler goroutine, of its own.
+	server.Config.SetKeepAlivesEnabled(false)
 	config := testConfig(server)
 	config.Token = "secret"
 	var dst bytes.Buffer
@@ -238,6 +244,8 @@ func TestDownloadStreamsPinnedAsset(t *testing.T) {
 		t.Errorf("download = %x, %v with %q; want %x, nil with %q", sum, err, dst.Bytes(), expected, content)
 	}
 	prefix := "/kang-sw/gotto-hando/releases/download/v1.0.0/"
+	mu.Lock()
+	defer mu.Unlock()
 	if want := []string{prefix + "SHA256SUMS", prefix + testAsset}; !slices.Equal(paths, want) {
 		t.Errorf("paths = %q, want %q", paths, want)
 	}
