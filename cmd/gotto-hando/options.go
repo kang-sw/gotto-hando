@@ -1,6 +1,10 @@
 package main
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+	"slices"
+)
 
 // optKind distinguishes a boolean flag from an option that consumes the
 // following argv token as its value.
@@ -14,10 +18,9 @@ const (
 // optDef is one recognized option. tableTracked marks options that have a
 // real row in assets/help.txt's OPTIONS section (`:47-116`); the four
 // --help* flags are SYNOPSIS-only (`:10-45`) and are excluded from the
-// OPTIONS-table drift check (options_drift_test.go). --bridge and
-// --version DO have their own OPTIONS rows (help.txt:83, :90) even though
-// they are also standalone invocation forms in SYNOPSIS, so they are
-// tableTracked here.
+// OPTIONS-table drift check (options_drift_test.go). --bridge, --version
+// and --update DO have their own OPTIONS rows even though they are also
+// standalone invocation forms in SYNOPSIS, so they are tableTracked here.
 type optDef struct {
 	long         string
 	short        string // "" when the row has no short alias
@@ -46,6 +49,7 @@ var optDefs = []optDef{
 	{"--expect-version", "", optValue, true},
 	{"--bridge", "", optFlag, true},
 	{"--version", "", optFlag, true},
+	{"--update", "", optFlag, true},
 	{"--request-perms", "", optFlag, true},
 	// SYNOPSIS-only standalone flags (help.txt:40-42); no OPTIONS row.
 	{"--help", "", optFlag, false},
@@ -96,6 +100,7 @@ type parsedOptions struct {
 
 	Bridge       bool
 	Version      bool
+	Update       bool // only ever set when --update is the whole argv
 	RequestPerms bool
 
 	Help, HelpMacos, HelpWindows, HelpRemote bool
@@ -105,8 +110,15 @@ type parsedOptions struct {
 // with "-"; the first remaining token becomes <dest>, later ones become
 // [line ...]. It does not validate dest/line syntax or option values
 // (DURATIONS grammar etc.) - callers decide what to do with them.
+//
+// --update is the exception: it is an error next to any other token. The
+// check looks at raw argv because the scan below would take --update as the
+// value of a preceding option, and drops duplicates and empty tokens.
 func parseArgs(args []string) (parsedOptions, error) {
 	var o parsedOptions
+	if len(args) > 1 && slices.Contains(args, "--update") {
+		return o, errors.New("--update must be used alone, without a destination, lines or other options")
+	}
 	destSet := false
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
@@ -158,6 +170,8 @@ func parseArgs(args []string) (parsedOptions, error) {
 				o.Bridge = true
 			case "--version":
 				o.Version = true
+			case "--update":
+				o.Update = true
 			case "--request-perms":
 				o.RequestPerms = true
 			case "--help":
