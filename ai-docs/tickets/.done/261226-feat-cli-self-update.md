@@ -5,6 +5,7 @@ sage-review-completeness: completed
 sage-review-design-reviewed: 964822e60cc4c451
 sage-review-completeness-reviewed: 964822e60cc4c451
 promoted: 2026-12-26
+completed: 2026-12-26
 ---
 
 # Add `--update` CLI Self-Update Command
@@ -112,3 +113,42 @@ Deliver the `internal/update` package, CLI wiring in `cmd/gotto-hando/`, normati
 - `//go:build windows` tests compiled locally via `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c ./internal/update`, and executed natively via `.github/workflows/ci.yml` `windows-latest` (or a native Windows host running the cross-compiled test binary); the phase Result records the compilation pass and cites the native-execution gate per (22).
 - Unparseable running version exit `1` with no download (24) and non-HTTPS redirect refusal diagnostic (26), via the in-process seam in (23).
 - Full local test suite (`go test -race ./...`), `scripts/vet.sh`, and cross-compile verification (`GOOS=darwin GOARCH=arm64`, `GOOS=darwin GOARCH=amd64`, `GOOS=windows GOARCH=amd64` with `CGO_ENABLED=0`).
+
+### Result (46f2b1d) - 2026-12-26
+
+Implemented standalone `gotto-hando --update` in `cmd/gotto-hando` and
+`internal/update`, with the command and exit codes in the embedded manual.
+The raw argv check reserves `--update` even after value-taking options.
+Use `./--update` for a file with that literal name. Help still wins.
+
+- The updater pins both downloads to one release. It limits in-memory
+  documents to 4 MiB each and the streamed asset to 100 MiB. It rejects an
+  empty executable and rereads the synced stage to verify its SHA-256.
+- The lead approved a target identity check before replacement after tests
+  reproduced a directory or other file being moved aside during download.
+  The check does not lock out concurrent changes between inspection and rename.
+- On Windows, if both installation and rollback fail, the updater tries to
+  keep the original under a unique `.recover` name outside the cleanup sweep.
+  It reports the actual recovery path even if the final rename also fails.
+  No bridge, SSH, installer, workflow, dependency or version changes were made.
+
+**Verification and review**
+
+- On macOS arm64, `go test -race -count=1 -v ./...` passed 652 tests and
+  subtests with 0 failures, 0 skips and 0 warnings. This includes offline TLS
+  tests, CLI and help drift checks, and the Windows swap and rollback tests
+  using injected file operations. `scripts/vet.sh`, formatting and
+  `git diff --check` passed with 0 warnings.
+- `CGO_ENABLED=0` CLI builds passed for darwin/arm64, darwin/amd64 and
+  windows/amd64. On macOS arm64, `--update --help` printed help and
+  `--version --update` exited 2. No live update or installation was run.
+- `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c ./internal/update`
+  passed locally. Native execution of the Windows lock tests remains gated
+  on `.github/workflows/ci.yml` `windows-latest` running
+  `go test ./... -race` after push, per (22).
+- Full independent correctness, fit, test and performance review covered
+  `511b033ce6f1ff4c85bf1daed97d0a64e575eb5c..46f2b1d00f2e6a1ea1d8362b8e609590d6a5995d`.
+  No Critical or Important findings remained. Minor observations were that a
+  process interrupted during download can leave a partial `.new` file,
+  default host and executable selection lack direct assertions, and the
+  README and project map could mention the command.
