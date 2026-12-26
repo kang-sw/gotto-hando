@@ -275,23 +275,93 @@ func TestSwapRollsBack(t *testing.T) {
 	f.wantNotes(t)
 }
 
+func recoveryName(unique string) string { return ".gotto-hando-update-" + unique + ".recover" }
+
+// newRollbackFailureFixture fails both the install and the rollback rename.
+func newRollbackFailureFixture(t *testing.T, cause, rollbackCause error) *swapFixture {
+	t.Helper()
+	return newSwapFixture(t, map[string]error{
+		"rename " + swapStage + " " + swapTarget:        cause,
+		"rename " + backupName("u1") + " " + swapTarget: rollbackCause,
+	})
+}
+
+func rollbackFailureCalls(recovery string) []string {
+	return []string{
+		"rename " + swapTarget + " " + backupName("u1"),
+		"rename " + swapStage + " " + swapTarget,
+		"rename " + backupName("u1") + " " + swapTarget,
+		"rename " + backupName("u1") + " " + recovery,
+	}
+}
+
 func TestSwapRollbackFailure(t *testing.T) {
 	cause, rollbackCause := errors.New("access denied"), errors.New("sharing violation")
-	install := "rename " + swapStage + " " + swapTarget
-	rollback := "rename " + backupName("u1") + " " + swapTarget
-	f := newSwapFixture(t, map[string]error{install: cause, rollback: rollbackCause})
+	f := newRollbackFailureFixture(t, cause, rollbackCause)
 	err := f.swap()
 	if !errors.Is(err, cause) || !errors.Is(err, rollbackCause) {
 		t.Fatalf("error %v does not wrap both causes", err)
 	}
 	wantError(t, err,
-		"preserved at "+f.path(backupName("u1")),
+		"preserved at "+f.path(recoveryName("u2")),
 		"stop any running gotto-hando, including --bridge",
 		"rename it back to "+f.path(swapTarget))
 	if strings.Contains(err.Error(), "unchanged") {
 		t.Errorf("error %q claims the original is unchanged", err)
 	}
-	f.wantCalls(t, "rename "+swapTarget+" "+backupName("u1"), install, rollback)
+	f.wantCalls(t, rollbackFailureCalls(recoveryName("u2"))...)
+	f.wantFiles(t, map[string]string{recoveryName("u2"): "original", swapStage: "update"})
+	f.wantNotes(t)
+
+	// A later update, after a reinstall, sweeps without touching the original.
+	f.faults, f.calls = nil, nil
+	f.write(t, swapTarget, "reinstalled")
+	if err := f.swap(); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(f.calls, "remove "+recoveryName("u2")) {
+		t.Errorf("swept the recovery file: calls = %q", f.calls)
+	}
+	f.wantFiles(t, map[string]string{recoveryName("u2"): "original", swapTarget: "update"})
+	f.wantNotes(t)
+}
+
+func TestSwapRecoveryRenameFailure(t *testing.T) {
+	cause, rollbackCause := errors.New("access denied"), errors.New("sharing violation")
+	recoveryCause := errors.New("disk error")
+	f := newRollbackFailureFixture(t, cause, rollbackCause)
+	f.faults["rename "+backupName("u1")+" "+recoveryName("u2")] = recoveryCause
+	err := f.swap()
+	for _, want := range []error{cause, rollbackCause, recoveryCause} {
+		if !errors.Is(err, want) {
+			t.Fatalf("error %v does not wrap %v", err, want)
+		}
+	}
+	wantError(t, err,
+		"still at "+f.path(backupName("u1")),
+		"recover it before running --update again",
+		"stop any running gotto-hando, including --bridge",
+		"rename it back to "+f.path(swapTarget))
+	if msg := err.Error(); strings.Contains(msg, "unchanged") || strings.Contains(msg, recoveryName("u2")) {
+		t.Errorf("error %q claims the original is unchanged or was moved", err)
+	}
+	f.wantCalls(t, rollbackFailureCalls(recoveryName("u2"))...)
 	f.wantFiles(t, map[string]string{backupName("u1"): "original", swapStage: "update"})
 	f.wantNotes(t)
+}
+
+func TestSwapRecoveryAvoidsExistingNames(t *testing.T) {
+	f := newRollbackFailureFixture(t, errors.New("access denied"), errors.New("sharing violation"))
+	f.write(t, recoveryName("U2"), "earlier original")
+	if err := os.Mkdir(f.path(recoveryName("u3")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantError(t, f.swap(), "preserved at "+f.path(recoveryName("u4")))
+	f.wantCalls(t, rollbackFailureCalls(recoveryName("u4"))...)
+	f.wantFiles(t, map[string]string{
+		recoveryName("U2"): "earlier original",
+		recoveryName("u3"): "dir",
+		recoveryName("u4"): "original",
+		swapStage:          "update",
+	})
 }
