@@ -98,27 +98,30 @@ grep for it.
                      user is already running.
                      Protocol and endpoint: --help-remote SESSION BRIDGE.
   --version          print the version; exit 0.
-  --update           self-update this local binary from the newest official
+  --update           Update this local binary from the newest official
                      GitHub Release for darwin/arm64, darwin/amd64, or
-                     windows/amd64. Standalone: no <dest>, lines, or other
-                     options (exit 2). --help* takes precedence over
-                     --update; --update --version exits 2.
-                     Resolves symlinks and replaces the running executable.
-                     No change when current >= latest. Prints plain stdout:
+                     windows/amd64. Use it alone with no <dest>, lines, or
+                     other options, or it exits 2. --help* takes precedence
+                     over --update. Passing --update with --version exits 2.
+                     It resolves symlinks and replaces the running
+                     executable. It makes no change when the current version
+                     is already at least as new as the latest release. It
+                     prints one of these plain stdout status lines.
                        up-to-date <ver>
                        updated <from> -> <to> (<path>)
-                     Uses GITHUB_TOKEN (fallback GH_TOKEN) on the initial
-                     API request only, never for asset downloads.
-                     SHA256SUMS and the asset share one release origin, so
-                     the checksum guards against corruption and truncation,
-                     not a compromised release.
-                     Running --bridge processes are never restarted
-                     automatically; restart them manually. On macOS with
-                     ad-hoc signing, TCC permissions may need
-                     re-verification. On Windows, if the binary is in use,
-                     the original is preserved: stop running gotto-hando
-                     (and --bridge) before retrying. If rollback also fails
-                     on Windows, restore the reported .old backup manually.
+                     If GITHUB_TOKEN is set, or GH_TOKEN as a fallback, the
+                     token is sent only on the initial API request. Asset
+                     downloads never receive it. SHA256SUMS and the asset
+                     come from the same release origin. The checksum guards
+                     against corruption and truncation. It cannot protect
+                     against a compromised release. Running --bridge
+                     processes are never restarted automatically, so restart
+                     them manually. On macOS with ad-hoc signing, TCC
+                     permissions may need re-verification. If Windows denies
+                     replacement, stop running gotto-hando including
+                     --bridge and retry. If rollback also fails, manually
+                     restore the original from the reported path before
+                     running another update.
   --request-perms    macOS only; used as `local --request-perms` or
                      `<dest> --request-perms`.
                      A process inside the GUI session calls
