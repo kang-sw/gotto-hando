@@ -22,24 +22,6 @@ Read at every session start, before other action:
 - **Ask first:** new components/protocols, architecture changes, cross-module interfaces, observable behavior changes.
 - **Always ask:** deleting functionality, changing protocol/API semantics, modifying persistence schema.
 
-### Review Policy
-
-<!-- Optional. This section's single `text` code fence is the one home for
-     every review-policy key: `review-track`, `release-boundary`,
-     `rendezvous-backend`, and `full-suite`. A second `### Review Policy`
-     section would be shadowed by the first. When declaring a value, use:
-
-       full-suite: <command or manual path | none>
-
-     The range review sweep runs the declared full suite in parallel with
-     its reviewers and clears a range only when it passes. Absent or `none`
-     runs no suite. Leave the section body empty until the project declares
-     a value. -->
-
-```text
-review-track: main
-```
-
 ### Implementation Conventions
 
 | paths | manual |
@@ -59,6 +41,24 @@ review-track: main
      Both keys are required; an empty section, a section carrying only one
      key, or no section at all declares no anchor. Leave the section empty
      until the project declares one, and delete it when it declares none. -->
+
+### Review Policy
+
+<!-- Optional. This section's single `text` code fence is the one home for
+     every review-policy key: `review-track`, `release-boundary`,
+     `rendezvous-backend`, and `full-suite`. A second `### Review Policy`
+     section would be shadowed by the first. When declaring a value, use:
+
+       full-suite: <command or manual path | none>
+
+     The range review sweep runs the declared full suite in parallel with
+     its reviewers and clears a range only when it passes. Absent or `none`
+     runs no suite. Leave the section body empty until the project declares
+     a value. -->
+
+```text
+review-track: main
+```
 
 ### Commit Rules
 
@@ -89,7 +89,7 @@ Auto-create one commit per logical unit. Include `## AI Context` explaining why 
 1. **Bidirectional bridge compatibility.** Before releasing a client-to-bridge protocol change, test old-client/new-bridge and new-client/old-bridge against the latest release; both directions must pass within one `major.minor` line, and either failure requires a minor bump before 1.0.
 
 <!-- Optional for GUI/TUI projects:
-1. **Headless-testable architecture.** Domain logic and state live in framework-agnostic layers testable without a display. UI layers stay thin: no branching logic, state ownership, or domain knowledge.
+1. **Headless-testable architecture.** Domain logic and state live in framework-agnostic layers testable without a display, with UI layers thin: no branching logic, state ownership, or domain knowledge.
 -->
 
 ## Project Orientation
@@ -125,4 +125,4 @@ Auto-create one commit per logical unit. Include `## AI Context` explaining why 
      `## Project Orientation` section or the `repo` note layer; a procedure
      goes in `ai-docs/manuals/`. -->
 
-<!-- Template Version: v0053 -->
+<!-- Template Version: v0054 -->
