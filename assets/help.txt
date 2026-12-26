@@ -13,6 +13,7 @@ grep for it.
   gotto-hando <dest>
   gotto-hando local|<dest> --request-perms
   gotto-hando --bridge
+  gotto-hando --update
   gotto-hando --help | --help-macos | --help-windows | --help-remote
   gotto-hando --version
 
@@ -97,6 +98,27 @@ grep for it.
                      user is already running.
                      Protocol and endpoint: --help-remote SESSION BRIDGE.
   --version          print the version; exit 0.
+  --update           self-update this local binary from the newest official
+                     GitHub Release for darwin/arm64, darwin/amd64, or
+                     windows/amd64. Standalone: no <dest>, lines, or other
+                     options (exit 2). --help* takes precedence over
+                     --update; --update --version exits 2.
+                     Resolves symlinks and replaces the running executable.
+                     No change when current >= latest. Prints plain stdout:
+                       up-to-date <ver>
+                       updated <from> -> <to> (<path>)
+                     Uses GITHUB_TOKEN (fallback GH_TOKEN) on the initial
+                     API request only, never for asset downloads.
+                     SHA256SUMS and the asset share one release origin, so
+                     the checksum guards against corruption and truncation,
+                     not a compromised release.
+                     Running --bridge processes are never restarted
+                     automatically; restart them manually. On macOS with
+                     ad-hoc signing, TCC permissions may need
+                     re-verification. On Windows, if the binary is in use,
+                     the original is preserved: stop running gotto-hando
+                     (and --bridge) before retrying. If rollback also fails
+                     on Windows, restore the reported .old backup manually.
   --request-perms    macOS only; used as `local --request-perms` or
                      `<dest> --request-perms`.
                      A process inside the GUI session calls
@@ -759,13 +781,14 @@ grep for it.
   E_UNKNOWN     anything else
 
 == EXIT CODES ==
-  0  every line ok
+  0  every line ok (or --update succeeded / already up-to-date)
   1  one or more lines failed at run time (some input was executed;
      includes --timeout expiry (E_TIMEOUT) and graceful cancellation
-     (E_CANCELED), held keys released)
-  2  syntax/validation error, -f mixed with [line ...], or an option the
-     platform does not support (nothing ran; from a <dest> as abort
-     E_VALIDATE)
+     (E_CANCELED), held keys released); or --update runtime failure
+     (network/API, bad tag or version, checksum mismatch, or file error)
+  2  syntax/validation error, -f mixed with [line ...], an unsupported
+     platform/arch or option, or invalid --update invocation (nothing ran;
+     from a <dest> as abort E_VALIDATE)
   3  destination failure: ssh could not connect, the remote binary was not
      found (`command not found`, wrong --remote-bin) or is another version
      (--expect-version), or the remote process exited before printing its
