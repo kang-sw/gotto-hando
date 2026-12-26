@@ -19,7 +19,7 @@
         "email": "ki6080@gmail.com",
         "clone_id": "fa937bd98e0ecedc",
         "track": "main",
-        "phase": "active",
+        "phase": "closed",
         "touched_at": "2026-12-26T12:17:15Z",
         "impl": {
           "branch": "impl/main/acre-pull-lint"
