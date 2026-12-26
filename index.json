@@ -14,17 +14,7 @@
       "registered_at": "2026-12-15T15:21:05Z"
     },
     "261226-feat-cli-self-update": {
-      "registered_at": "2026-12-26T00:59:29Z",
-      "lease": {
-        "email": "ki6080@gmail.com",
-        "clone_id": "fa937bd98e0ecedc",
-        "track": "main",
-        "phase": "closed",
-        "touched_at": "2026-12-26T12:17:15Z",
-        "impl": {
-          "branch": "impl/main/acre-pull-lint"
-        }
-      }
+      "registered_at": "2026-12-26T00:59:29Z"
     }
   }
 }
