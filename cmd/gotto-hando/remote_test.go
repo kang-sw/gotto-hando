@@ -596,3 +596,84 @@ func TestRemotePasteErrSrcRestored(t *testing.T) {
 		t.Errorf("stdout = %q, want the wire's inlined src NOT to leak through", out)
 	}
 }
+
+func TestRemoteCaptureWriteFailureDrains(t *testing.T) {
+	for _, mode := range []string{"fail-fast", "keep-going"} {
+		t.Run(mode, func(t *testing.T) {
+			args := []string{"devbox", "--jsonl", "--out", writeTempFile(t, "blocked"), "--cap-on-error"}
+			if mode == "keep-going" {
+				args = append(args, "-k")
+			}
+			out, stderr, code := runBin(t, "", append(args, "cap", "kd[]shift", "qinfo")...)
+			if code != 1 || stderr != "" || strings.Contains(out, "unknown") {
+				t.Fatalf("exit %d: %s %s", code, out, stderr)
+			}
+			for _, want := range []string{`"src":"cap","code":"E_CAPTURE"`, `"status":"ok","cmd":"qinfo"`, `"event":"done","ok":2,"err":1,"skip":0`, `"held_released":1`} {
+				if !strings.Contains(out, want) {
+					t.Errorf("missing %s in %s", want, out)
+				}
+			}
+		})
+	}
+}
+
+// Exercise the same response bytes through the full SSH wrapper and the
+// bridge transport. The burst is just over 16 MiB before its delimiters.
+func replayResults(t *testing.T, transport, wire, dir string, jsonl bool) (string, int) {
+	t.Helper()
+	const src = "cap[n=2,ms=5]"
+	if transport == "bridge" {
+		return bridgeRun(t, parsedOptions{Out: dir, JSONL: jsonl}, scriptedBridge(wire), src)
+	}
+	args := []string{"replay", "--remote-bin", writeTempFile(t, wire), "--out", dir}
+	if jsonl {
+		args = append(args, "--jsonl")
+	}
+	out, stderr, code := runBin(t, "", append(args, src)...)
+	if stderr != "" {
+		t.Fatalf("stderr %s", stderr)
+	}
+	return out, code
+}
+
+func TestRelayLargeBurstAndFinalDone(t *testing.T) {
+	for _, transport := range []string{"bridge", "ssh"} {
+		t.Run(transport, func(t *testing.T) {
+			dir := t.TempDir()
+			frame := `{"fmt":"png","data":"` + strings.Repeat("A", 8<<20) + `"}`
+			wire := relayStart + `{"line":1,"status":"ok","cmd":"cap","frames":[` + frame + "," + frame + `]}` + "\r\n" +
+				`{"event":"done","ok":1,"err":0,"skip":0,"elapsed_ms":19,"held_released":0}`
+			out, code := replayResults(t, transport, wire, dir, true)
+			if code != 0 || strings.Contains(out, `"data"`) || strings.Count(out, `"path"`) != 3 || !strings.Contains(out, `"elapsed_ms":19`) {
+				t.Fatalf("exit %d, output %.512s", code, out)
+			}
+			files, err := os.ReadDir(dir)
+			if err != nil || len(files) != 2 {
+				t.Fatalf("files %v %v", files, err)
+			}
+			for _, file := range files {
+				if info, err := file.Info(); err != nil || info.Size() != 6<<20 {
+					t.Fatalf("%s: %v %v", file.Name(), info, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRelayTruncatedAtEOF(t *testing.T) {
+	for _, transport := range []string{"bridge", "ssh"} {
+		for _, mode := range []string{"plain", "jsonl"} {
+			t.Run(transport+"/"+mode, func(t *testing.T) {
+				dir := t.TempDir()
+				wire := relayStart + `{"line":1,"status":"ok","cmd":"cap","data":"fragment`
+				out, code := replayResults(t, transport, wire, dir, mode == "jsonl")
+				if code != 5 || !strings.Contains(out, "unknown") || strings.Count(out, "\n") != 2 || strings.Contains(out, "fragment") {
+					t.Fatalf("exit %d: %s", code, out)
+				}
+				if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+					t.Fatalf("unexpected files %v %v", files, err)
+				}
+			})
+		}
+	}
+}

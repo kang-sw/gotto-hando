@@ -455,3 +455,31 @@ func TestForwardToBridgeCancelDeliversCanceledExit1(t *testing.T) {
 		})
 	}
 }
+
+func TestBridgeFileTimeoutAndStdinEOF(t *testing.T) {
+	for _, tc := range []struct{ flag, want string }{
+		{"--timeout", "E_TIMEOUT"},
+		{"--cancel-on-stdin-eof", "E_CANCELED"},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			remoteEnv(t)
+			withBridgeSession(t, &bridge.Session{Backend: &dryrun.Backend{CaptureResult: bridgeImage()}})
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			defer writer.Close()
+			dir := t.TempDir()
+			path := writeTempFile(t, "cap\nsleep[]5s\nqinfo\n")
+			args := []string{"local", "--out", dir, "--delay", "0", "-f", path, tc.flag}
+			if tc.flag == "--timeout" {
+				args = append(args, "500ms")
+			}
+			stdout := &cancelTriggerWriter{needle: "1 ok cap", onMatch: func() { _ = writer.Close() }}
+			var stderr bytes.Buffer
+			code := run(args, reader, stdout, &stderr)
+			out := stdout.String()
+			if code != 1 || !strings.Contains(out, "1 ok cap "+dir) || !strings.Contains(out, tc.want) || !strings.Contains(out, "done ok=1 err=1 skip=1") {
+				t.Fatalf("exit %d: %s %s", code, out, stderr.String())
+			}
+		})
+	}
+}

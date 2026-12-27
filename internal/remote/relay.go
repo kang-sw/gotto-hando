@@ -32,6 +32,14 @@ type Relay struct {
 	// its clipboard text must be written to.
 	QClipPaths map[int]string
 
+	// Bridge results already carry the original source, unlike SSH rewrites.
+	KeepWireSrc    bool
+	InlineCaptures bool
+	// CaptureWriteErrors counts peer successes converted to local E_CAPTURE
+	// results. Subtract these from done.ok and add them to done.err.
+	CaptureWriteErrors int
+
+	failed map[int]bool
 	capSeq int
 }
 
@@ -58,40 +66,59 @@ type lineHead struct {
 	TMS    int64  `json:"t_ms"`
 }
 
-// Process handles one decoded per-line wire object: it performs any local
-// side effect (capture file write, qclip[f] write-back) and returns the
-// printable Result. rawForJSONL is the same bytes as raw when the caller
-// may print them verbatim for --jsonl (every command whose fields need no
-// local rewrite - the common case, guaranteeing byte-for-byte parity with
-// a genuine local run since both sides use output.WriteResult); it is nil
-// for cap and err lines, whose JSONL bytes must be rebuilt with local
-// path/src values.
+// Process consumes results in wire order. A nil rawForJSONL means the
+// result needs local serialization. A capture write failure is a printable
+// result, not a stream failure.
 func (rl *Relay) Process(raw []byte) (res output.Result, rawForJSONL []byte, err error) {
 	var h lineHead
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return output.Result{}, nil, err
 	}
-
-	if h.Status == "err" {
-		localSrc := h.Src
-		if op := rl.opByLine(h.Line); op != nil {
-			localSrc = op.Src
+	res = output.Result{Line: h.Line, Status: h.Status, Cmd: h.Cmd, TMS: h.TMS}
+	switch h.Status {
+	case "err":
+		// An error capture reuses the failed line, even for a failed cap.
+		extra := rl.failed[h.Line]
+		rl.markFailed(h.Line)
+		res.Src, res.ErrCode, res.ErrMsg = h.Src, output.ErrorCode(h.Code), h.Msg
+		if rl.KeepWireSrc || extra {
+			return res, raw, nil
 		}
-		return output.Result{
-			Line: h.Line, Status: "err", Cmd: h.Cmd, Src: localSrc,
-			ErrCode: output.ErrorCode(h.Code), ErrMsg: h.Msg,
-		}, nil, nil
+		if op := rl.opByLine(h.Line); op != nil {
+			res.Src = op.Src
+		}
+		return res, nil, nil
+	case "skip":
+		return res, raw, nil
+	case "ok", "warn":
+		// Only these statuses carry data for local files.
+	default:
+		return output.Result{}, nil, fmt.Errorf("invalid result status %q", h.Status)
 	}
 
-	var fields map[string]json.RawMessage
-	_ = json.Unmarshal(raw, &fields)
-
 	if h.Cmd == "cap" {
-		res, err := rl.processCapture(h, fields)
+		if rl.InlineCaptures {
+			// Ignore the (potentially large) encoded strings. Plain output
+			// needs only geometry and a count, JSONL keeps the original bytes.
+			var w struct {
+				captureGeometry
+				Frames []struct{} `json:"frames"`
+			}
+			if err := json.Unmarshal(raw, &w); err != nil {
+				return output.Result{}, nil, err
+			}
+			res.AlwaysShow = true
+			res.Detail = captureField("(inline)", w.W, w.H, w.Origin, w.Scale)
+			for i := 1; i < len(w.Frames); i++ {
+				res.Extra = append(res.Extra, "  "+res.Detail)
+			}
+			return res, raw, nil
+		}
+		res, err := rl.processCapture(h, raw)
 		return res, nil, err
 	}
 
-	if path, has := rl.QClipPaths[h.Line]; has {
+	if path, has := rl.QClipPaths[h.Line]; has && h.Cmd == "qclip" {
 		var v struct {
 			Text string `json:"text"`
 		}
@@ -102,11 +129,19 @@ func (rl *Relay) Process(raw []byte) (res output.Result, rawForJSONL []byte, err
 		}
 	}
 
-	res = output.Result{Line: h.Line, Status: h.Status, Cmd: h.Cmd, TMS: h.TMS}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
 	if detail, extra, alwaysShow, ok := engine.ResultDetailFromJSON(h.Cmd, fields); ok {
 		res.Detail, res.Extra, res.AlwaysShow = detail, extra, alwaysShow
 	}
 	return res, raw, nil
+}
+
+func (rl *Relay) markFailed(line int) {
+	if rl.failed == nil {
+		rl.failed = make(map[int]bool)
+	}
+	rl.failed[line] = true
 }
 
 // wireCaptureFrame is one --inline-captures frame's wire shape
@@ -121,13 +156,17 @@ type wireCaptureFrame struct {
 
 // wireCapture is a cap result's wire shape with --inline-captures.
 type wireCapture struct {
-	Data   string             `json:"data"`
-	Fmt    string             `json:"fmt"`
-	W      int                `json:"w"`
-	H      int                `json:"h"`
-	Origin [2]int             `json:"origin"`
-	Scale  float64            `json:"scale"`
+	Data string `json:"data"`
+	Fmt  string `json:"fmt"`
+	captureGeometry
 	Frames []wireCaptureFrame `json:"frames"`
+}
+
+type captureGeometry struct {
+	W      int     `json:"w"`
+	H      int     `json:"h"`
+	Origin [2]int  `json:"origin"`
+	Scale  float64 `json:"scale"`
 }
 
 // processCapture decodes one cap line's inline base64 frame(s), writes
@@ -137,14 +176,15 @@ type wireCapture struct {
 // for the --jsonl object's field shape/order (path,w,h,origin,scale,
 // [frames],t_ms - matching internal/engine's own captureJSON order
 // exactly since both are hand-written against the same help.txt example).
-func (rl *Relay) processCapture(h lineHead, fields map[string]json.RawMessage) (output.Result, error) {
+func (rl *Relay) processCapture(h lineHead, raw []byte) (output.Result, error) {
 	var w wireCapture
-	if err := decodeInto(fields, &w); err != nil {
+	if err := json.Unmarshal(raw, &w); err != nil {
 		return output.Result{}, err
 	}
 
-	label, explicit := "cap", ""
-	if op := rl.opByLine(h.Line); op != nil {
+	label, explicit, src := "error", "", ""
+	if op := rl.opByLine(h.Line); op != nil && op.Kind == ir.KindCapture && !rl.failed[h.Line] {
+		label, src = "cap", op.Src
 		if op.Label != "" {
 			label = op.Label
 		}
@@ -162,13 +202,19 @@ func (rl *Relay) processCapture(h lineHead, fields map[string]json.RawMessage) (
 
 	paths := make([]string, n)
 	for i, fr := range frames {
+		if fr.Data == "" {
+			return output.Result{}, fmt.Errorf("missing inline capture frame %d", i)
+		}
 		data, err := base64.StdEncoding.DecodeString(fr.Data)
 		if err != nil {
 			return output.Result{}, fmt.Errorf("decode inline capture frame %d: %w", i, err)
 		}
 		path := engine.CapturePath(rl.OutDir, explicit, label, ts, seq, i, n)
 		if err := engine.WriteCaptureFile(path, data); err != nil {
-			return output.Result{}, err
+			rl.CaptureWriteErrors++
+			rl.markFailed(h.Line)
+			return output.Result{Line: h.Line, Cmd: h.Cmd, Status: "err", Src: src,
+				ErrCode: output.ECapture, ErrMsg: err.Error()}, nil
 		}
 		paths[i] = path
 	}
@@ -196,7 +242,7 @@ func (rl *Relay) processCapture(h lineHead, fields map[string]json.RawMessage) (
 	}
 
 	return output.Result{
-		Line: h.Line, Status: "ok", Cmd: "cap", AlwaysShow: true,
+		Line: h.Line, Status: h.Status, Cmd: "cap", AlwaysShow: true,
 		Detail: detail, Extra: extra, JSON: jsonPairs, TMS: h.TMS,
 	}, nil
 }
@@ -206,17 +252,6 @@ func (rl *Relay) processCapture(h lineHead, fields map[string]json.RawMessage) (
 // :587).
 func captureField(path string, w, h int, origin [2]int, scale float64) string {
 	return fmt.Sprintf("%s %dx%d origin=%d,%d scale=%g", path, w, h, origin[0], origin[1], scale)
-}
-
-// decodeInto re-marshals a field map back to JSON and decodes it into
-// dst - a convenience mirroring internal/engine.ResultDetailFromJSON's own
-// decodeFields helper.
-func decodeInto(fields map[string]json.RawMessage, dst any) error {
-	b, err := json.Marshal(fields)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(b, dst)
 }
 
 // WriteQClipFile writes one qclip[f]<path> result's clipboard text to a

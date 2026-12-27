@@ -6,6 +6,7 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kang-sw/gotto-hando/internal/ir"
@@ -16,11 +17,6 @@ import (
 // defaultTimeoutMS is --timeout's default (help.txt OPTIONS :56-59,
 // LIMITS "--timeout default 300s").
 const defaultTimeoutMS = 300_000
-
-// scannerMaxBuf bounds one relayed JSONL line's size (a capture's inline
-// base64 can be far larger than the 64 KiB INPUT line limit) - matches
-// dispatch_windows.go's bridge forwarder buffer exactly.
-const scannerMaxBuf = 16 * 1024 * 1024
 
 // remoteBinName resolves --remote-bin (default "gotto-hando", help.txt
 // OPTIONS :64-67).
@@ -59,8 +55,8 @@ func sshArgs(opts parsedOptions, fo remote.ForwardOptions) []string {
 // directly through (so ssh's own diagnostics and the remote's own
 // pre-start stderr - including "version mismatch: ..." and usage errors -
 // reach the caller verbatim, help-remote.txt TROUBLESHOOTING) and stdin
-// from the given reader. It returns a scanner over the child's stdout.
-func startSSH(ctx context.Context, args []string, stdin io.Reader, stderr io.Writer) (cmd *exec.Cmd, scanner *bufio.Scanner, err error) {
+// from the given reader. It returns a buffered reader over the child's stdout.
+func startSSH(ctx context.Context, args []string, stdin io.Reader, stderr io.Writer) (cmd *exec.Cmd, reader *bufio.Reader, err error) {
 	cmd = exec.CommandContext(ctx, "ssh", args...)
 	cmd.Stderr = stderr
 	cmd.Stdin = stdin
@@ -71,25 +67,17 @@ func startSSH(ctx context.Context, args []string, stdin io.Reader, stderr io.Wri
 	if err := cmd.Start(); err != nil {
 		return nil, nil, err
 	}
-	sc := bufio.NewScanner(stdoutPipe)
-	sc.Buffer(make([]byte, 4096), scannerMaxBuf)
-	return cmd, sc, nil
+	return cmd, bufio.NewReader(stdoutPipe), nil
 }
 
-// waitForStart reads the remote's first stdout line and reports whether it
-// is a "start" event (help-remote.txt HOW IT WORKS step 4: "wait for the
-// start object; until then any failure - ssh, binary not found, usage
-// error or version mismatch from the remote binary - is exit 3 and
-// nothing ran"). It does a single Scan, not a discard loop: the remote
-// always emits "start" as its very first stdout line, so any other first
-// line (or EOF) is itself the failure. ok is false on EOF or a non-start
-// first line; the decoded event (including the remote's real target.os,
-// review I1) is only meaningful when ok is true.
-func waitForStart(scanner *bufio.Scanner) (remote.StartEvent, bool) {
-	if !scanner.Scan() {
+// waitForStart requires start on the first line. An SSH failure before
+// this point is E_CONNECT, even when the remote binary printed diagnostics.
+func waitForStart(reader *bufio.Reader) (remote.StartEvent, bool) {
+	line, ok := readRelayLine(reader)
+	if !ok {
 		return remote.StartEvent{}, false
 	}
-	return remote.DecodeStart(scanner.Bytes())
+	return remote.DecodeStart(line)
 }
 
 // runRemote implements the <dest> ssh wrapper (help-remote.txt HOW IT
@@ -114,12 +102,12 @@ func runRemote(opts parsedOptions, seq *ir.Sequence, lines []string, stdin io.Re
 	if len(rewritten) > 0 {
 		stdinText += "\n"
 	}
-	cmd, scanner, err := startSSH(ctx, args, strings.NewReader(stdinText), stderr)
+	cmd, reader, err := startSSH(ctx, args, strings.NewReader(stdinText), stderr)
 	if err != nil {
 		return abort(output.EConnect, "ssh spawn failed: "+err.Error())
 	}
 
-	startEvt, started := waitForStart(scanner)
+	startEvt, started := waitForStart(reader)
 	if !started {
 		_ = cmd.Wait()
 		return abort(output.EConnect, "remote process ended before its start line")
@@ -132,113 +120,21 @@ func runRemote(opts parsedOptions, seq *ir.Sequence, lines []string, stdin io.Re
 	}
 	rl := &remote.Relay{OutDir: outDir, LocalSeq: seq, QClipPaths: qclipPaths}
 
-	localStart := time.Now()
-	var ok, errN, skip int
-	// stateUnknownDone is the ERROR POLICY "Connection loss" path for
-	// every site AFTER this wrapper has already committed to printing
-	// its own start object (line 186 below): the channel dropped with
-	// no done/abort received, some results possibly already relayed.
-	// It prints ONLY a synthesized done with state=unknown, exit 5 - it
-	// must never re-print start, since that would emit a SECOND
-	// {"event":"start"} object and break the "exactly one start" byte-
-	// identity contract a genuine local run guarantees (review NEW-1,
-	// a regression introduced by relay #1's C1 fix, which mistakenly
-	// folded WriteStartOS into this same closure for both the pre- and
-	// post-start-committed cases). The pre-first-result EOF case below
-	// (scanner.Scan failing before line 186 ever runs) is handled
-	// inline instead, mirroring runRemoteRequestPerms's own pre-result
-	// EOF branch: start has not been printed yet there, so that one
-	// site alone prints start + done together. Never routes through
-	// abort(): exit 3 (E_CONNECT) is reserved for failures BEFORE the
-	// start object arrives (help-remote.txt HOW IT WORKS step 4), and a
-	// dropped connection after start is a categorically different, and
-	// differently-exit-coded, outcome (review C1).
-	stateUnknownDone := func() int {
-		_ = cmd.Wait()
-		_ = output.WriteDone(stdout, opts.JSONL, remote.SynthesizeDone(ok, errN, skip, localStart))
-		return output.ExitStateUnknown
+	// SSH sends the sequence up front on stdin and has no cancel channel.
+	// Even without -k, a local E_CAPTURE drains to the real remote done so
+	// later results and held_released reflect what actually ran.
+	wait := sync.OnceFunc(func() { _ = cmd.Wait() })
+	defer wait()
+	code := relayStream(reader, opts, rl, startEvt.Target.OS, stdout, func(code output.ErrorCode, msg string) int {
+		// Finish copying SSH diagnostics before abort writes to the same stderr.
+		wait()
+		return abort(code, msg)
+	}, nil)
+	if code == output.ExitStateUnknown {
+		// A malformed stream can leave ssh blocked writing unread stdout.
+		cancel()
 	}
-
-	// A preflight-style "abort" (help.txt OUTPUT "Abort") can only ever be
-	// the very first thing after "start" - engine.Run only ever sets
-	// Summary.Aborted from Preflight, which always runs before any line
-	// executes - so the first post-start line decides the outcome exactly
-	// like dispatch_windows.go's forwardToBridge: an abort here must route
-	// through the generic abort() closure (matching a direct local run's
-	// own preflight-abort contract - plain: nothing on stdout, one stderr
-	// line; jsonl: start+abort together) WITHOUT this wrapper's own local
-	// start ever reaching stdout. Only once this first line is confirmed
-	// NOT an abort does the wrapper commit to printing its own start and
-	// begin streaming.
-	//
-	// A post-start EOF (scanner.Scan returning false right here, before
-	// any content line arrives) is NOT an abort - it is the connection-
-	// loss case above (review C1): the start object WAS seen, so exit 3
-	// ("before its start line") would be factually wrong. This wrapper's
-	// own start has NOT been printed yet at this point (line 186 below
-	// is what commits to it), so - unlike stateUnknownDone's mid-run
-	// sites - this site alone must print start itself before the
-	// synthesized done (review NEW-1; mirrors runRemoteRequestPerms's
-	// own pre-result EOF branch, which does the same inline start+done).
-	if !scanner.Scan() {
-		_ = cmd.Wait()
-		_ = output.WriteStartOS(stdout, opts.JSONL, opts.Dest, outDir, startEvt.Target.OS)
-		_ = output.WriteDone(stdout, opts.JSONL, remote.SynthesizeDone(ok, errN, skip, localStart))
-		return output.ExitStateUnknown
-	}
-	first := append([]byte(nil), scanner.Bytes()...)
-	if a, isAbort := remote.DecodeAbort(first); isAbort {
-		_ = cmd.Wait()
-		return abort(output.ErrorCode(a.Code), a.Msg)
-	}
-
-	_ = output.WriteStartOS(stdout, opts.JSONL, opts.Dest, outDir, startEvt.Target.OS)
-
-	line := first
-	for {
-		if d, isDone := remote.DecodeDone(line); isDone {
-			_ = output.WriteDone(stdout, opts.JSONL, output.Done{
-				OK: d.OK, Err: d.Err, Skip: d.Skip, ElapsedMS: d.ElapsedMS,
-				HeldReleased: d.HeldReleased, StateUnknown: d.State == "unknown",
-			})
-			_ = cmd.Wait()
-			if d.State == "unknown" {
-				return output.ExitStateUnknown
-			}
-			if d.Err > 0 {
-				return output.ExitRuntimeFailure
-			}
-			return output.ExitOK
-		}
-
-		res, rawForJSONL, perr := rl.Process(line)
-		if perr != nil {
-			return stateUnknownDone()
-		}
-		switch res.Status {
-		case "err":
-			errN++
-		case "skip":
-			skip++
-		default:
-			ok++
-		}
-		if opts.JSONL && rawForJSONL != nil {
-			if _, werr := stdout.Write(append(rawForJSONL, '\n')); werr != nil {
-				return stateUnknownDone()
-			}
-		} else {
-			_ = output.WriteResult(stdout, opts.JSONL, opts.Quiet, res)
-		}
-
-		if !scanner.Scan() {
-			// scanner ended without a done after start: connection lost
-			// mid-run, or the local --timeout+5s deadline killed ssh
-			// (ERROR POLICY "Connection loss").
-			return stateUnknownDone()
-		}
-		line = append([]byte(nil), scanner.Bytes()...)
-	}
+	return code
 }
 
 // runRemoteRequestPerms implements `<dest> --request-perms`
@@ -253,12 +149,12 @@ func runRemoteRequestPerms(opts parsedOptions, stdin io.Reader, stdout, stderr i
 	ctx, cancel := context.WithTimeout(cancelCtx, sshDeadline(opts))
 	defer cancel()
 
-	cmd, scanner, err := startSSH(ctx, args, strings.NewReader(""), stderr)
+	cmd, reader, err := startSSH(ctx, args, strings.NewReader(""), stderr)
 	if err != nil {
 		return abort(output.EConnect, "ssh spawn failed: "+err.Error())
 	}
 
-	startEvt, started := waitForStart(scanner)
+	startEvt, started := waitForStart(reader)
 	if !started {
 		_ = cmd.Wait()
 		return abort(output.EConnect, "remote process ended before its start line")
@@ -270,13 +166,13 @@ func runRemoteRequestPerms(opts parsedOptions, stdin io.Reader, stdout, stderr i
 	// abort (e.g. E_VALIDATE for a non-macOS remote, help.txt OPTIONS
 	// --request-perms) is the first thing after "start" and must never
 	// let this wrapper's own local start reach stdout in plain mode.
-	if !scanner.Scan() {
+	line, ok := readRelayLine(reader)
+	if !ok {
 		_ = cmd.Wait()
 		_ = output.WriteStartOS(stdout, opts.JSONL, opts.Dest, outDir, startEvt.Target.OS)
 		_ = output.WriteDone(stdout, opts.JSONL, remote.SynthesizeDone(0, 0, 0, time.Now()))
 		return output.ExitStateUnknown
 	}
-	line := append([]byte(nil), scanner.Bytes()...)
 
 	if a, isAbort := remote.DecodeAbort(line); isAbort {
 		_ = cmd.Wait()

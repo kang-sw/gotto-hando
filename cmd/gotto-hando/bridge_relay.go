@@ -1,141 +1,140 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 
 	"github.com/kang-sw/gotto-hando/internal/bridge"
-	"github.com/kang-sw/gotto-hando/internal/engine"
+	"github.com/kang-sw/gotto-hando/internal/ir"
 	"github.com/kang-sw/gotto-hando/internal/output"
+	"github.com/kang-sw/gotto-hando/internal/remote"
 )
 
-// bridge_relay.go holds the bridge-forwarding wire-decode/relay helpers
-// shared by every platform that has a local->bridge forwarding path
-// (currently windows's dispatch_windows.go and darwin's
-// dispatch_darwin.go, 260908-feat-remote-ssh Phase 0/2). It carries no
-// build tag - it imports nothing platform-specific - so both files' own
-// forwardToBridge/requestPerms implementations can call these symbols
-// directly instead of duplicating them per GOOS.
-
-// decodeAbortEvent reports whether line is a bridge "abort" event
-// (internal/output.WriteAbortEvent's jsonl shape) and, if so, its code/msg.
-func decodeAbortEvent(line []byte) (code output.ErrorCode, msg string, ok bool) {
-	var v struct {
-		Event string `json:"event"`
-		Code  string `json:"code"`
-		Msg   string `json:"msg"`
-	}
-	if json.Unmarshal(line, &v) != nil || v.Event != "abort" {
-		return "", "", false
-	}
-	return output.ErrorCode(v.Code), v.Msg, true
-}
-
-// wireDone is the bridge "done" event's decoded shape (internal/output.
-// WriteDone's jsonl fields).
-type wireDone struct {
-	Event        string `json:"event"`
-	OK           int    `json:"ok"`
-	Err          int    `json:"err"`
-	Skip         int    `json:"skip"`
-	ElapsedMS    int64  `json:"elapsed_ms"`
-	HeldReleased int    `json:"held_released"`
-	State        string `json:"state"`
-}
-
-func decodeDoneEvent(line []byte) (wireDone, bool) {
-	var d wireDone
-	if json.Unmarshal(line, &d) != nil || d.Event != "done" {
-		return wireDone{}, false
-	}
-	return d, true
-}
-
-// resultCounts returns a bridge result's contribution to the forwarder's
-// post-start connection-loss summary. It intentionally ignores malformed or
-// non-result frames, which relayResult preserves under the existing contract.
-//
-// The engine's end-of-run held-key/button cleanup writes auxiliary warn
-// frames with cmd kd or md. Those frames are visible output, but they do not
-// increment engine.Summary.OK (only their originating operation does), so
-// they must not inflate a synthesized unknown-state done total. Ordinary
-// primary warnings, currently win with multiple matches, still count as OK.
-func resultCounts(line []byte) (ok, errN, skip int) {
-	var event struct {
-		Status string `json:"status"`
-		Cmd    string `json:"cmd"`
-	}
-	if json.Unmarshal(line, &event) != nil {
-		return 0, 0, 0
-	}
-	switch event.Status {
-	case "ok":
-		return 1, 0, 0
-	case "err":
-		return 0, 1, 0
-	case "skip":
-		return 0, 0, 1
-	case "warn":
-		if event.Cmd == "kd" || event.Cmd == "md" {
-			return 0, 0, 0
-		}
-		return 1, 0, 0
-	default:
-		return 0, 0, 0
-	}
-}
-
-// relayResult prints one bridge per-line result event to stdout in
-// whichever form the caller asked for. --jsonl forwards the line
-// byte-for-byte (the bridge's own writer, internal/output.WriteResult, is
-// the exact function the local run path already uses, so the wire shape
-// is already identical); plain mode decodes it and rebuilds Detail/Extra
-// via engine.ResultDetailFromJSON.
-func relayResult(opts parsedOptions, stdout io.Writer, line []byte) error {
-	if opts.JSONL {
-		_, err := stdout.Write(append(append([]byte(nil), line...), '\n'))
-		return err
-	}
-	var w struct {
-		Line   int    `json:"line"`
-		Status string `json:"status"`
-		Cmd    string `json:"cmd"`
-		Src    string `json:"src"`
-		Code   string `json:"code"`
-		Msg    string `json:"msg"`
-	}
-	if err := json.Unmarshal(line, &w); err != nil {
-		return nil
-	}
-	res := output.Result{Line: w.Line, Status: w.Status, Cmd: w.Cmd, Src: w.Src, ErrMsg: w.Msg, ErrCode: output.ErrorCode(w.Code)}
-	if w.Status != "err" {
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(line, &fields) == nil {
-			if detail, extra, alwaysShow, ok := engine.ResultDetailFromJSON(w.Cmd, fields); ok {
-				res.Detail, res.Extra, res.AlwaysShow = detail, extra, alwaysShow
-			}
-		}
-	}
-	return output.WriteResult(stdout, false, opts.Quiet, res)
-}
-
-// relayDone prints the bridge's "done" event to stdout - verbatim in
-// --jsonl mode, reformatted via output.WriteDone in plain mode.
-func relayDone(opts parsedOptions, stdout io.Writer, line []byte, d wireDone) error {
-	if opts.JSONL {
-		_, err := stdout.Write(append(append([]byte(nil), line...), '\n'))
-		return err
-	}
-	return output.WriteDone(stdout, false, output.Done{
-		OK: d.OK, Err: d.Err, Skip: d.Skip, ElapsedMS: d.ElapsedMS,
-		HeldReleased: d.HeldReleased, StateUnknown: d.State == "unknown",
+// runBridgeRequest shares the request upload, cancel watcher and result
+// stream across the Unix socket and the Windows named pipe.
+func runBridgeRequest(ctx context.Context, conn io.ReadWriteCloser, opts parsedOptions, seq *ir.Sequence, stdout io.Writer, abort func(output.ErrorCode, string) int) int {
+	req, err := bridge.EncodeRequest(seq, bridge.RunEnvelope{
+		DeadlineMS: resolvedTimeoutMS(opts),
+		KeepGoing:  opts.KeepGoing,
+		Quiet:      opts.Quiet,
+		CapOnError: opts.CapOnError,
 	})
+	if err != nil {
+		return abort(output.EValidate, err.Error())
+	}
+	if err := writeBridgeRequest(ctx, conn, append(req, '\n')); err != nil {
+		if ctx.Err() != nil {
+			return abort(output.ECanceled, "run canceled")
+		}
+		return abort(output.EConnect, "bridge connection failed: "+err.Error())
+	}
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopWatch := startBridgeCancelWatcher(watchCtx, conn)
+	defer stopWatch()
+
+	reader := bufio.NewReader(conn)
+	if _, ok := waitForStart(reader); !ok {
+		return abort(output.EConnect, "bridge connection closed before responding")
+	}
+	rl := &remote.Relay{
+		LocalSeq: seq, OutDir: output.DefaultOutDir(opts.Out, opts.Dest, newRunID()),
+		InlineCaptures: opts.InlineCaptures, KeepWireSrc: true,
+	}
+	return relayStream(reader, opts, rl, runtime.GOOS, stdout, abort, cancel)
+}
+
+// readRelayLine allows a burst of inline PNGs to exceed the Scanner limit.
+// A final unterminated line is usable only if the entire JSON value arrived.
+func readRelayLine(reader *bufio.Reader) ([]byte, bool) {
+	line, err := reader.ReadBytes('\n')
+	if err != nil && (err != io.EOF || !json.Valid(line)) {
+		return nil, false
+	}
+	line = bytes.TrimSuffix(line, []byte{'\n'})
+	return bytes.TrimSuffix(line, []byte{'\r'}), true
+}
+
+// relayStream runs after the peer's start. Peek for a preflight abort before
+// printing our own start: abort owns its output, even in plain mode. Every
+// other path (including immediate EOF) must print exactly one start.
+func relayStream(reader *bufio.Reader, opts parsedOptions, rl *remote.Relay, targetOS string, stdout io.Writer, abort func(output.ErrorCode, string) int, cancelBridge context.CancelFunc) int {
+	startedAt := time.Now()
+	line, more := readRelayLine(reader)
+	if a, isAbort := remote.DecodeAbort(line); isAbort {
+		return abort(output.ErrorCode(a.Code), a.Msg)
+	}
+	_ = output.WriteStartOS(stdout, opts.JSONL, opts.Dest, rl.OutDir, targetOS)
+	var ok, errN, skip int
+	for ; more; line, more = readRelayLine(reader) {
+		if d, done := remote.DecodeDone(line); done {
+			failures := rl.CaptureWriteErrors
+			summary := output.Done{
+				OK: d.OK - failures, Err: d.Err + failures, Skip: d.Skip,
+				HeldReleased: d.HeldReleased, ElapsedMS: d.ElapsedMS, StateUnknown: d.State == "unknown",
+			}
+			var err error
+			if opts.JSONL && failures == 0 {
+				_, err = stdout.Write(append(line, '\n'))
+			} else {
+				err = output.WriteDone(stdout, opts.JSONL, summary)
+			}
+			if err != nil {
+				break
+			}
+			if summary.StateUnknown {
+				return output.ExitStateUnknown
+			}
+			if summary.Err > 0 {
+				return output.ExitRuntimeFailure
+			}
+			return output.ExitOK
+		}
+
+		before := rl.CaptureWriteErrors
+		res, raw, err := rl.Process(line)
+		if err != nil {
+			break
+		}
+		if rl.CaptureWriteErrors > before && !opts.KeepGoing && cancelBridge != nil {
+			// Ask the existing watcher to cancel once. Keep reading results
+			// that raced with cancellation, cleanup warnings and real done.
+			cancelBridge()
+		}
+		if opts.JSONL && raw != nil {
+			_, err = stdout.Write(append(raw, '\n'))
+		} else {
+			err = output.WriteResult(stdout, opts.JSONL, opts.Quiet, res)
+		}
+		if err != nil {
+			break
+		}
+
+		switch res.Status {
+		case "err":
+			errN++
+		case "skip":
+			skip++
+		case "warn":
+			// releaseAll warnings are auxiliary, not additional operations.
+			if res.Cmd != "kd" && res.Cmd != "md" {
+				ok++
+			}
+		case "ok":
+			ok++
+		}
+	}
+	_ = output.WriteDone(stdout, opts.JSONL, remote.SynthesizeDone(ok, errN, skip, startedAt))
+	return output.ExitStateUnknown
 }
 
 // writePermsResult prints --request-perms' terminal output and returns its
@@ -252,8 +251,8 @@ func writeBridgeRequest(ctx context.Context, conn io.ReadWriteCloser, data []byt
 // startBridgeCancelWatcher monitors ctx after the bridge request has been sent.
 // On cancellation, it sends a cancel frame so the bridge stops the in-flight
 // run, runs bounded releaseAll, and streams E_CANCELED + done (exit 1) instead
-// of forcing exit 5. If writing fails or the bridge does not finish within
-// bridgeCancelGrace, it closes conn as a fallback. Callers must defer the
+// of forcing exit 5. If the bridge does not finish within bridgeCancelGrace,
+// it closes conn as a fallback. Callers must defer the
 // returned stop function.
 func startBridgeCancelWatcher(ctx context.Context, conn io.ReadWriteCloser) func() {
 	doneWatch := make(chan struct{})
@@ -265,11 +264,10 @@ func startBridgeCancelWatcher(ctx context.Context, conn io.ReadWriteCloser) func
 			timer := time.AfterFunc(bridgeCancelGrace, func() {
 				_ = conn.Close()
 			})
-			if _, err := conn.Write(append(bridge.EncodeCancel(), '\n')); err != nil {
-				timer.Stop()
-				_ = conn.Close()
-				return
-			}
+			// A late cancel (e.g. a failed final file write) can race with a
+			// peer that has already stopped reading. Even if Write fails,
+			// allow the pending done to drain within the same grace period.
+			_, _ = conn.Write(append(bridge.EncodeCancel(), '\n'))
 			<-doneWatch
 			timer.Stop()
 		case <-doneWatch:
