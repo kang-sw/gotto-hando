@@ -7,6 +7,7 @@ sage-review-completeness: completed
 sage-review-design-reviewed: 07e97cdf3c7c7cea
 sage-review-completeness-reviewed: 07e97cdf3c7c7cea
 promoted: 2026-12-27
+completed: 2026-12-27
 ---
 
 # Fix bridge-forwarded --out capture saving and shared relay file-corruption bugs
@@ -111,3 +112,43 @@ Auditing `internal/remote/relay.go` (which already decodes inline PNGs for `ssh 
      - SSH `remote_test.go` coverage for local `WriteCaptureFile` failure (unwritable `--out`): emits `E_CAPTURE`, drains to the remote process's real `done`, adjusts `done.ok`/`done.err` counts, and exits `1` (`(34)`).
      - Regression checks for `-f`, `--timeout`, and `--cancel-on-stdin-eof` over `--bridge`.
    - Full local verification: `go test -race -count=1 ./...`, `scripts/vet.sh`, `gofmt`, `CGO_ENABLED=0` cross-builds (`darwin/arm64`, `darwin/amd64`, `windows/amd64`), and `GOOS=windows go test -c ./cmd/gotto-hando ./internal/remote ./internal/bridge`.
+
+### Result (035fc57) - 2026-12-27
+
+The macOS and Windows bridge clients now share the SSH capture relay. They
+write single and burst PNGs to client paths, preserve capture details under
+`-q` and pass through inline JSONL when requested. The relay writes files
+only for `ok` and `warn`. It tracks failed lines so an error capture uses
+the `error` label and never inherits an input or failed capture path.
+
+A local write failure produces `E_CAPTURE` and adjusts the peer's done
+counts. Without `-k` the bridge client requests cancellation and allows
+the real done to arrive within the existing grace period, even if the
+peer stopped reading. SSH drains through done in either mode. Neither
+client triggers another error capture. Both clients accept large bursts
+and complete JSON at EOF. After start, a lost stream or truncated final
+object produces one unknown-state done and exit 5.
+
+No wire or version changes. Bridge and direct-local `qclip[f]` writeback
+remain with 261227-bug-qclip-file-local-and-bridge.
+
+**Verification and review**
+
+- `go test -race -count=1 ./...`, `scripts/vet.sh`, gofmt and
+  `git diff --check` passed locally with 0 warnings. Coverage included
+  both transports above 16 MiB, truncated streams, file preservation,
+  write errors, `-f`, timeout and stdin cancellation.
+- Both v0.2.1 directions passed using net.Pipe and dryrun. The archived
+  client retained its inline capture behavior with the current session.
+  The new client wrote local captures with the session verified identical
+  to the v0.2.1 tag.
+- CGO-disabled builds passed for darwin/arm64, darwin/amd64 and
+  windows/amd64. Windows tests compiled for cmd/gotto-hando,
+  internal/remote and internal/bridge. Native Windows execution remains
+  for CI.
+- Full independent large correctness, fit, test and performance review
+  covered `e80de3b3594426e2db67ea52b9450cc2be8cca5b..035fc57b13d1fa4e57af98219f2a30d1e1c764b2`.
+  No Critical or Important findings. Minor observations concerned stale
+  comments about the response limit and caller locations, missing coverage
+  for malformed output from a still-writing SSH process, and timing that
+  could let the late-cancel test miss a regression.
