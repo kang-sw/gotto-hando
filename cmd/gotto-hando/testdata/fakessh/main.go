@@ -29,6 +29,19 @@ func run(args []string) int {
 	dest, remoteBin, rest := args[0], args[1], args[2:]
 
 	switch dest {
+	case "replay":
+		// The test supplies a JSONL response fixture as --remote-bin.
+		f, err := os.Open(remoteBin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer f.Close()
+		if _, err := io.Copy(os.Stdout, f); err != nil {
+			return 1
+		}
+		return 0
+
 	case "connectfail":
 		// Simulates ssh itself failing before ever reaching a remote
 		// process: nothing on stdout, one stderr line, exit 255 (a

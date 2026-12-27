@@ -3,8 +3,10 @@ package remote
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -195,5 +197,92 @@ func TestSynthesizeDone(t *testing.T) {
 	}
 	if d.ElapsedMS < 0 {
 		t.Errorf("d.ElapsedMS = %d, want >= 0", d.ElapsedMS)
+	}
+}
+
+func TestRelayNoWritesForSkippedOrFailedResults(t *testing.T) {
+	for _, cmd := range []string{"cap", "qclip"} {
+		for _, status := range []string{"skip", "err"} {
+			t.Run(cmd+"/"+status, func(t *testing.T) {
+				path := writeFile(t, "untouched")
+				src := "cap[]" + path
+				rl := Relay{OutDir: t.TempDir()}
+				if cmd == "qclip" {
+					src = "qclip[f]" + path
+					rl.QClipPaths = map[int]string{1: path}
+				}
+				rl.LocalSeq = parseInlined(t, []string{src})
+				line := `{"line":1,"status":"` + status + `","cmd":"` + cmd + `"}`
+				res, raw, err := rl.Process([]byte(line))
+				if err != nil || res.Status != status || (status == "skip" && string(raw) != line) {
+					t.Fatalf("Process = %+v %q %v", res, raw, err)
+				}
+				if data, err := os.ReadFile(path); err != nil || string(data) != "untouched" {
+					t.Fatalf("original changed: %q %v", data, err)
+				}
+			})
+		}
+	}
+}
+
+func TestRelayErrorCaptureIgnoresFailedPath(t *testing.T) {
+	for _, cmd := range []string{"paste[f]", "cap[]", "qclip[f]", "clip[f]", "txt[f]"} {
+		t.Run(cmd, func(t *testing.T) {
+			path := writeFile(t, "keep")
+			rl := Relay{LocalSeq: parseInlined(t, []string{cmd + path}), OutDir: t.TempDir()}
+			if cmd == "qclip[f]" {
+				rl.QClipPaths = map[int]string{1: path}
+			}
+			if _, _, err := rl.Process([]byte(`{"line":1,"status":"err","cmd":"` + strings.Split(cmd, "[")[0] + `"}`)); err != nil {
+				t.Fatal(err)
+			}
+			res, _, err := rl.Process([]byte(`{"line":1,"status":"ok","cmd":"cap","data":"UE5H"}`))
+			if err != nil || res.Status != "ok" {
+				t.Fatalf("%+v %v", res, err)
+			}
+			out := res.JSON[0].Val.(string)
+			if filepath.Dir(out) != rl.OutDir || !strings.HasPrefix(filepath.Base(out), "0000-error-") || filepath.Ext(out) != ".png" {
+				t.Fatalf("wrong path %q", out)
+			}
+			for name, want := range map[string]string{path: "keep", out: "PNG"} {
+				if got, err := os.ReadFile(name); err != nil || string(got) != want {
+					t.Fatalf("%q: %q %v", name, got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRelayWarnCaptureBurst(t *testing.T) {
+	dir := t.TempDir()
+	seq := parseInlined(t, []string{"cap[n=2,ms=100]" + filepath.Join(dir, "shot.png")})
+	rl := Relay{LocalSeq: seq, OutDir: t.TempDir()}
+	res, raw, err := rl.Process([]byte(`{"line":1,"status":"warn","cmd":"cap","w":2,"h":3,"scale":1,"frames":[{"data":"YQ=="},{"data":"Yg==","scheduled_ms":100}]}`))
+	if err != nil || raw != nil || res.Status != "warn" || !res.AlwaysShow || len(res.Extra) != 1 {
+		t.Fatalf("%+v %q %v", res, raw, err)
+	}
+	frames := res.JSON[len(res.JSON)-1].Val.([]map[string]any)
+	if len(frames) != 2 || frames[1]["scheduled_ms"] != int64(100) {
+		t.Fatalf("frames = %v", frames)
+	}
+	for i, base := range []string{"shot-00.png", "shot-01.png"} {
+		path := filepath.Join(dir, base)
+		if got, err := os.ReadFile(path); err != nil || string(got) != []string{"a", "b"}[i] || frames[i]["path"] != path {
+			t.Fatalf("%s = %q %v, frames = %v", path, got, err, frames)
+		}
+	}
+}
+
+func TestRelayCaptureWriteFailure(t *testing.T) {
+	rl := Relay{LocalSeq: parseInlined(t, []string{"cap[label=test]", "cap"}), OutDir: writeFile(t, "blocked")}
+	if _, _, err := rl.Process([]byte(`{"line":2,"status":"err","cmd":"cap"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for i, src := range []string{"cap[label=test]", ""} {
+		wire := fmt.Sprintf(`{"line":%d,"status":"ok","cmd":"cap","data":"UE5H"}`, i+1)
+		res, raw, err := rl.Process([]byte(wire))
+		if err != nil || raw != nil || res.Status != "err" || res.Src != src || res.ErrCode != output.ECapture || res.ErrMsg == "" || rl.CaptureWriteErrors != i+1 {
+			t.Fatalf("Process = %+v %q %v, failures=%d", res, raw, err, rl.CaptureWriteErrors)
+		}
 	}
 }

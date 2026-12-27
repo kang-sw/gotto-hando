@@ -65,23 +65,16 @@ func requestPerms(opts parsedOptions, stdout, stderr io.Writer, abort func(outpu
 		return abort(output.EConnect, "bridge connection failed: "+err.Error())
 	}
 
-	scanner := bufio.NewScanner(conn)
-	scanner.Buffer(make([]byte, 4096), 16*1024*1024)
-
-	// First line is always the bridge's own start object (internal/bridge/
-	// session.go's Handle writes it unconditionally) - discard it, this
-	// forwarder builds its own start/perms output via writePermsResult
-	// instead (mirrors forwardToBridge's identical discard).
-	if !scanner.Scan() {
+	reader := bufio.NewReader(conn)
+	if _, ok := waitForStart(reader); !ok {
 		return abort(output.EConnect, "bridge connection closed before responding")
 	}
-
-	if !scanner.Scan() {
+	line, ok := readRelayLine(reader)
+	if !ok {
 		return abort(output.EConnect, "bridge connection closed before responding")
 	}
-	line := append([]byte(nil), scanner.Bytes()...)
-	if code, msg, isAbort := decodeAbortEvent(line); isAbort {
-		return abort(code, msg)
+	if a, isAbort := remote.DecodeAbort(line); isAbort {
+		return abort(output.ErrorCode(a.Code), a.Msg)
 	}
 	if p, ok := remote.DecodePerms(line); ok {
 		return writePermsResult(opts, stdout, p.Accessibility == "ok", p.Screen == "ok")
@@ -193,14 +186,7 @@ func shouldForwardToBridge(_ *ir.Sequence) bool {
 // fine.
 var dialBridge = darwin.DialBridge
 
-// forwardToBridge implements darwin's local->bridge forwarding path
-// (dispatch.go's shouldForwardToBridge branch, 260908-feat-remote-ssh
-// Phase 2): dial the already-running `gotto-hando --bridge` listener for
-// this user, forward seq plus a run envelope built from opts, and relay
-// the bridge's JSONL response stream back to stdout in whichever form
-// (plain/--jsonl) the caller asked for. Mirrors dispatch_windows.go's
-// forwardToBridge exactly, modulo the transport (no username/pipe-name
-// resolution needed here).
+// forwardToBridge connects to the current user's session bridge.
 func forwardToBridge(ctx context.Context, opts parsedOptions, seq *ir.Sequence, stdout, stderr io.Writer, abort func(output.ErrorCode, string) int) int {
 	if err := ctx.Err(); err != nil {
 		return abort(output.ECanceled, "run canceled")
@@ -211,93 +197,5 @@ func forwardToBridge(ctx context.Context, opts parsedOptions, seq *ir.Sequence, 
 	}
 	defer conn.Close()
 
-	req, err := bridge.EncodeRequest(seq, bridge.RunEnvelope{
-		DeadlineMS: resolvedTimeoutMS(opts),
-		KeepGoing:  opts.KeepGoing,
-		Quiet:      opts.Quiet,
-		CapOnError: opts.CapOnError,
-	})
-	if err != nil {
-		return abort(output.EValidate, err.Error())
-	}
-	if err := writeBridgeRequest(ctx, conn, append(req, '\n')); err != nil {
-		if ctx.Err() != nil {
-			return abort(output.ECanceled, "run canceled")
-		}
-		return abort(output.EConnect, "bridge connection failed: "+err.Error())
-	}
-	stopCancelWatch := startBridgeCancelWatcher(ctx, conn)
-	defer stopCancelWatch()
-
-	scanner := bufio.NewScanner(conn)
-	scanner.Buffer(make([]byte, 4096), 16*1024*1024)
-
-	// First line is always the bridge's own start object
-	// (internal/bridge/session.go's Handle writes it unconditionally,
-	// before checking anything else) - discard it, this forwarder prints
-	// its own start object instead (using local-only dest/out values).
-	if !scanner.Scan() {
-		return abort(output.EConnect, "bridge connection closed before responding")
-	}
-
-	// The next line decides the outcome: an immediate "abort" (e.g. IR
-	// schema mismatch) means no local start is ever printed, matching the
-	// local run's own plain-mode "no start on the abort path" contract
-	// (output.WriteAbort's doc comment) - so route it through the same
-	// abort() closure dispatch.go already built. Anything else is the
-	// first content event, after which this forwarder commits to its own
-	// start object.
-	if !scanner.Scan() {
-		return abort(output.EConnect, "bridge connection closed before responding")
-	}
-	line := append([]byte(nil), scanner.Bytes()...)
-	if code, msg, isAbort := decodeAbortEvent(line); isAbort {
-		return abort(code, msg)
-	}
-
-	outDir := output.DefaultOutDir(opts.Out, opts.Dest, newRunID())
-	_ = output.WriteStart(stdout, opts.JSONL, opts.Dest, outDir)
-	startedAt := time.Now()
-	ok, errN, skip := 0, 0, 0
-	// Local start was already emitted above, so this path must emit only done
-	// (never another start). resultCounts tracks primary op results (counting
-	// ordinary warnings as ok) while excluding end-of-run kd/md auto-release
-	// warnings to stay aligned with engine.Run.
-	stateUnknownDone := func() int {
-		_ = output.WriteDone(stdout, opts.JSONL, output.Done{
-			OK: ok, Err: errN, Skip: skip, ElapsedMS: time.Since(startedAt).Milliseconds(), StateUnknown: true,
-		})
-		return output.ExitStateUnknown
-	}
-
-	for {
-		if code, msg, isAbort := decodeAbortEvent(line); isAbort {
-			// Defensive only: the protocol never sends "abort" after
-			// "start" (Handle returns immediately on its own abort path),
-			// but if it ever did, WriteAbortEvent (not abort()) avoids
-			// double-printing the start object we already committed to.
-			_ = output.WriteAbortEvent(stdout, opts.JSONL, code, msg)
-			return output.AbortExit(code)
-		}
-		if done, ok := decodeDoneEvent(line); ok {
-			if err := relayDone(opts, stdout, line, done); err != nil {
-				return stateUnknownDone()
-			}
-			if done.Err > 0 {
-				return output.ExitRuntimeFailure
-			}
-			return output.ExitOK
-		}
-		if err := relayResult(opts, stdout, line); err != nil {
-			return stateUnknownDone()
-		}
-		resultOK, resultErr, resultSkip := resultCounts(line)
-		ok += resultOK
-		errN += resultErr
-		skip += resultSkip
-		if !scanner.Scan() {
-			return stateUnknownDone()
-		}
-		line = append([]byte(nil), scanner.Bytes()...)
-	}
+	return runBridgeRequest(ctx, conn, opts, seq, stdout, abort)
 }

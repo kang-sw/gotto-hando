@@ -2,19 +2,24 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/kang-sw/gotto-hando/internal/backend"
 	"github.com/kang-sw/gotto-hando/internal/backend/dryrun"
 	"github.com/kang-sw/gotto-hando/internal/bridge"
+	"github.com/kang-sw/gotto-hando/internal/output"
 )
 
 // TestWriteBridgeRequestUnblocksOnCancel verifies N4: if conn.Write blocks
@@ -341,5 +346,227 @@ func TestWriteBridgeRequestPreCanceledSkipsWrite(t *testing.T) {
 	}
 	if conn.writes.Load() != 0 || conn.closes.Load() != 0 {
 		t.Fatalf("writes=%d closes=%d, want 0/0 on pre-canceled ctx", conn.writes.Load(), conn.closes.Load())
+	}
+}
+
+func bridgeImage() backend.Image {
+	return backend.Image{W: 2, H: 1, OriginX: -4, OriginY: 3, Scale: 1.5, Pixels: []byte{1, 2, 3, 255, 4, 5, 6, 255}}
+}
+
+// Use the production request upload and watcher, with either a real session
+// or a scripted peer that can send abnormal stream boundaries.
+func bridgeRun(t *testing.T, opts parsedOptions, serve func(net.Conn), lines ...string) (string, int) {
+	t.Helper()
+	opts.Dest = "local"
+	opts.Delay = "0"
+	seq, diags := parseAndValidate(opts, lines)
+	if len(diags) != 0 {
+		t.Fatalf("parse %v: %v", lines, diags)
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	if err := client.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		defer server.Close()
+		serve(server)
+	}()
+	var buf bytes.Buffer
+	code := runBridgeRequest(context.Background(), client, opts, seq, &buf, func(code output.ErrorCode, msg string) int {
+		t.Errorf("unexpected abort: %s %s", code, msg)
+		return output.AbortExit(code)
+	})
+	<-finished
+	return buf.String(), code
+}
+
+func captureSession(be *dryrun.Backend) func(net.Conn) {
+	be.CaptureResult = bridgeImage()
+	session := &bridge.Session{Backend: be}
+	return func(conn net.Conn) { session.Handle(context.Background(), conn) }
+}
+
+func TestBridgeCaptureFiles(t *testing.T) {
+	for _, mode := range []string{"plain", "quiet", "jsonl", "inline", "env", "default"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "missing")
+			explicit := filepath.Join(root, "nested", "shot.png")
+			opts := parsedOptions{Out: dir, JSONL: mode == "jsonl", Quiet: mode == "quiet" || mode == "inline", InlineCaptures: mode == "inline"}
+			if mode == "env" || mode == "default" {
+				opts.Out = ""
+				t.Setenv("GOTTO_HANDO_OUT", dir)
+				if mode == "default" {
+					t.Setenv("GOTTO_HANDO_OUT", "")
+					t.Setenv("TMPDIR", root)
+				}
+			}
+			out, code := bridgeRun(t, opts, captureSession(&dryrun.Backend{}), "cap", "cap[]"+explicit, "cap[n=2,ms=5,label=pair]")
+			if code != 0 || strings.Contains(out, `"data"`) {
+				t.Fatalf("exit %d: %s", code, out)
+			}
+			if opts.InlineCaptures {
+				if strings.Count(out, "(inline) 2x1 origin=-4,3 scale=1.5") != 4 {
+					t.Fatalf("inline detail: %s", out)
+				}
+				if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
+					t.Fatalf("unexpected files %v %v", files, err)
+				}
+				return
+			}
+			if mode == "default" {
+				dir = strings.TrimPrefix(strings.Split(out, "\n")[0], "out ")
+				if filepath.Dir(filepath.Clean(dir)) != filepath.Join(root, "gotto-hando", "local") {
+					t.Fatalf("default: %q", dir)
+				}
+			}
+			files, err := os.ReadDir(dir)
+			if err != nil || len(files) != 3 || !strings.HasPrefix(files[0].Name(), "0000-cap-") || !strings.HasPrefix(files[1].Name(), "0002-pair-") {
+				t.Fatalf("files %v %v: %s", files, err, out)
+			}
+			paths := []string{filepath.Join(dir, files[0].Name()), explicit, filepath.Join(dir, files[1].Name()), filepath.Join(dir, files[2].Name())}
+			for _, path := range paths {
+				data, err := os.ReadFile(path)
+				if err != nil || !bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")) {
+					t.Fatalf("PNG %s: %v", path, err)
+				}
+				if !opts.JSONL && !strings.Contains(out, path+" 2x1 origin=-4,3 scale=1.5") {
+					t.Errorf("missing %s in %s", path, out)
+				}
+			}
+			if opts.JSONL {
+				lines := strings.Split(strings.TrimSpace(out), "\n")
+				var burst struct {
+					Path   string
+					Frames []struct{ Path string }
+				}
+				if len(lines) != 5 || capturePathFromLine(t, lines[1]) != paths[0] || capturePathFromLine(t, lines[2]) != explicit {
+					t.Fatalf("unexpected JSONL %s", out)
+				}
+				if json.Unmarshal([]byte(lines[3]), &burst) != nil || burst.Path != paths[2] || len(burst.Frames) != 2 ||
+					burst.Frames[0].Path != paths[2] || burst.Frames[1].Path != paths[3] {
+					t.Fatalf("unexpected JSONL %s", out)
+				}
+			}
+		})
+	}
+}
+
+func TestBridgeErrorCaptureAndSkip(t *testing.T) {
+	for _, cmd := range []string{"paste[f]", "cap[]"} {
+		t.Run(cmd, func(t *testing.T) {
+			original := writeTempFile(t, "source")
+			skipped := writeTempFile(t, "preserve")
+			dir := t.TempDir()
+			failed := false
+			be := &dryrun.Backend{FailOn: func(call string) error {
+				if !failed && (strings.HasPrefix(call, "ClipboardSet ") || strings.HasPrefix(call, "Capture ")) {
+					failed = true
+					return errors.New("forced failure")
+				}
+				return nil
+			}}
+			out, code := bridgeRun(t, parsedOptions{Out: dir, JSONL: true, CapOnError: true}, captureSession(be), cmd+original, "cap[]"+skipped)
+			if code != 1 || !strings.Contains(out, `"status":"skip","cmd":"cap"`) || !strings.Contains(out, `"ok":1,"err":1,"skip":1`) {
+				t.Fatalf("exit %d: %s", code, out)
+			}
+			files, err := os.ReadDir(dir)
+			if err != nil || len(files) != 1 || !strings.HasPrefix(files[0].Name(), "0000-error-") {
+				t.Fatalf("error capture %v %v: %s", files, err, out)
+			}
+			for path, want := range map[string]string{original: "source", skipped: "preserve"} {
+				if got, err := os.ReadFile(path); err != nil || string(got) != want {
+					t.Fatalf("%s = %q %v", path, got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestBridgeCaptureWriteFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		keep   bool
+		lines  []string
+		counts string
+	}{
+		{"fail-fast", false, []string{"cap", "sleep[]5s", "qinfo"}, `"ok":0,"err":2,"skip":1`},
+		{"keep-going", true, []string{"cap", "qinfo"}, `"ok":1,"err":1,"skip":0`},
+		{"last", false, []string{"cap"}, `"ok":0,"err":1,"skip":0`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := parsedOptions{Out: writeTempFile(t, "blocked"), KeepGoing: tc.keep, JSONL: true, CapOnError: true}
+			out, code := bridgeRun(t, opts, captureSession(&dryrun.Backend{}), tc.lines...)
+			if code != 1 || !strings.Contains(out, `"src":"cap","code":"E_CAPTURE"`) || !strings.Contains(out, tc.counts) || strings.Contains(out, "unknown") {
+				t.Fatalf("exit %d: %s", code, out)
+			}
+			if tc.name == "fail-fast" && (!strings.Contains(out, "E_CANCELED") || !strings.Contains(out, `"status":"skip"`)) {
+				t.Fatalf("no cancellation: %s", out)
+			}
+			if tc.keep && !strings.Contains(out, `"status":"ok","cmd":"qinfo"`) {
+				t.Fatalf("missing later result: %s", out)
+			}
+		})
+	}
+}
+
+func scriptedBridge(wire string) func(net.Conn) {
+	return func(conn net.Conn) {
+		if _, err := bufio.NewReader(conn).ReadBytes('\n'); err == nil {
+			_, _ = io.WriteString(conn, wire)
+		}
+	}
+}
+
+const relayStart = `{"event":"start","target":{"os":"darwin"}}` + "\r\n"
+
+func TestBridgeInlineVerbatim(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "clip.txt")
+	body := `{"line":1, "cmd":"cap","status":"ok","fmt":"png","data":"UE5H"}` + "\n" +
+		`{"line":2,"cmd":"qclip","status":"ok","text":"no write"}` + "\n" +
+		`{"line":3, "cmd":"paste","status":"err","src":"paste[]","code":"E_CLIPBOARD","msg":"failed"}` + "\n" +
+		`{"event":"done", "ok":2,"err":1,"skip":0}`
+	out, code := bridgeRun(t, parsedOptions{JSONL: true, InlineCaptures: true, Out: dir}, scriptedBridge(relayStart+body), "cap", "qclip[f]"+path, "paste[]text")
+	_, tail, _ := strings.Cut(out, "\n")
+	if code != 1 || tail != body+"\n" {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("unexpected files %v %v", files, err)
+	}
+}
+
+// Simulate a peer that stopped accepting writes just before cancellation.
+type rejectedCancelConn struct {
+	net.Conn
+	attempted chan struct{}
+}
+
+func (c rejectedCancelConn) Write(p []byte) (int, error) {
+	if bridge.IsCancelFrame(p) {
+		close(c.attempted)
+		return 0, io.ErrClosedPipe
+	}
+	return c.Conn.Write(p)
+}
+
+func TestBridgeLateCancelDrainsDone(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	conn := rejectedCancelConn{client, make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := startBridgeCancelWatcher(ctx, conn)
+	defer stop()
+	cancel()
+	<-conn.attempted
+	go func() { _, _ = io.WriteString(server, `{"event":"done"}`+"\n") }()
+	if line, ok := readRelayLine(bufio.NewReader(client)); !ok || string(line) != `{"event":"done"}` {
+		t.Fatalf("lost pending done: %q", line)
 	}
 }

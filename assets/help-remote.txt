@@ -76,7 +76,13 @@ wrapper, the session bridge, remote setup, quoting, troubleshooting.
      stderr line `abort: <message> (<E_CODE>)`) and exits with its code's
      exit code (E_VALIDATE 2, E_CONNECT 3, else 4); the remote process's
      own exit status is diagnostic only. Otherwise the exit code is
-     computed from the done object exactly as for local.
+     computed from the done object exactly as for local. A local capture
+     write error emits err E_CAPTURE, is reflected in the done counts and
+     exits 1 (with no extra --cap-on-error capture). Direct bridge
+     forwarding without -k requests cancellation (already completed ops may
+     still report), while -k continues. Over ssh there is no cancel
+     channel for these errors, so the run drains to the remote done object
+     either way.
   Ctrl-C locally ends the ssh session; the remote process treats the lost
   channel as a cancel, the bridge aborts the run when its caller goes away,
   and held keys are released. --timeout is enforced by the bridge (err

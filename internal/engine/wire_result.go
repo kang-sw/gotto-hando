@@ -24,8 +24,8 @@ import (
 // exec. Every other command kind has no Detail in plain mode today either
 // (execute()'s switch never sets one for them), so the caller's generic
 // no-Detail fallback is already correct for them; cap is intentionally
-// excluded (ticket Out of Scope: no inline-PNG decode / local file
-// writing through the bridge this slice).
+// excluded because internal/remote.Relay handles inline and file-backed
+// captures for both bridge and SSH clients.
 //
 // ok is false when cmd is not one of the above, or a required field is
 // missing/malformed - the caller should fall back to its generic case.
