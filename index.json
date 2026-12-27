@@ -14,17 +14,7 @@
       "registered_at": "2026-12-15T15:21:05Z"
     },
     "261227-bug-bridge-out-relay": {
-      "registered_at": "2026-12-27T06:18:13Z",
-      "lease": {
-        "email": "ki6080@gmail.com",
-        "clone_id": "fa937bd98e0ecedc",
-        "track": "main",
-        "phase": "closed",
-        "touched_at": "2026-12-27T06:38:15Z",
-        "impl": {
-          "branch": "impl/main/swung-saved-vegan"
-        }
-      }
+      "registered_at": "2026-12-27T06:18:13Z"
     },
     "261227-bug-qclip-file-local-and-bridge": {
       "registered_at": "2026-12-27T06:18:18Z"
